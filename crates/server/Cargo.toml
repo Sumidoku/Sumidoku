@@ -33,6 +33,12 @@ prost = "0.14"
 flate2 = "1"
 # where the Stream trait for axum Body::from_stream comes from; no transitive dependencies
 futures-core = "0.3"
+# TryStreamExt/StreamExt for row-by-row SQLite cursors and upload chunks (already in the locked tree)
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+# streaming gzip for .json.gz backups; both are already in the locked tree via tower-http,
+# with only the pure-Rust flate2 gzip codec enabled (no new C dependencies)
+async-compression = { version = "0.4", default-features = false, features = ["tokio", "gzip"] }
+tokio-util = { version = "0.7", default-features = false, features = ["io-util"] }
 # login host parsing (the wasm crate already depends on it, no new crate added to the dependency tree)
 url = "2.5"
 # canonically equivalent instance names share a slug; idna already pulls this version

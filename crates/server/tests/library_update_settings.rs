@@ -275,8 +275,7 @@ async fn scheduled_library_clock_stays_out_of_backups() {
 			.await
 			.expect("seed scheduler clock");
 
-		let (status, mut doc) = request(&app.app, "GET", "/api/v1/backups/document", None).await;
-		assert_eq!(status, StatusCode::OK);
+		let mut doc = common::export_backup_doc(&app.app).await;
 		assert!(doc["settings"].get(key).is_none(), "{doc}");
 
 		doc["settings"][key] = json!(123);

@@ -223,7 +223,7 @@ async fn backup_round_trips_incognito() {
 
 	let (status, _, bytes) = request_full(&a.app, "GET", "/api/v1/backups/document", None).await;
 	assert_eq!(status, StatusCode::OK);
-	let doc: Value = serde_json::from_slice(&bytes).expect("backup json");
+	let doc: Value = serde_json::from_slice(&common::decode_backup_bytes(&bytes)).expect("backup json");
 	assert_eq!(doc["library"][0]["incognito"], true, "导出应带单本隐身标志");
 
 	// restoring into a fresh instance: the flag travels with the library entry

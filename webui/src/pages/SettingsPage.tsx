@@ -37,6 +37,7 @@ import {
 	useImportSuwayomi,
 	useLibraryAuthors,
 	useLibraryTags,
+	usePreviewBackup,
 	useRenameCategory,
 	useReorderCategories,
 	useReorderFilterGroups,
@@ -67,6 +68,8 @@ import type {
 	SuwayomiSourceReport
 } from '../api/types';
 import type { TriStateSelection } from '../lib/triState';
+import { backupPreviewFromReport, describeBackupError } from '../lib/backupUpload';
+import type { BackupPreview } from '../lib/backupUpload';
 import { formatBytes } from '../lib/format';
 import { MANGA_CONTENT_RATING_LEVELS } from '../lib/source';
 import { useTheme } from '../lib/theme';
@@ -1659,36 +1662,6 @@ const BACKUP_SECTIONS = [
 	{ key: 'sourceSettings', labelKey: 'settings.backupSourceSettings' }
 ] as const;
 
-interface BackupPreview {
-	doc: unknown;
-	createdAt: number | null;
-	counts: Record<string, number>;
-}
-
-function previewCounts(doc: Record<string, unknown>): Record<string, number> {
-	const count = (key: string): number => {
-		const v = doc[key];
-		if (Array.isArray(v)) return v.length;
-		if (v && typeof v === 'object') return Object.keys(v).length;
-		return 0;
-	};
-	const sourceSettings = doc['sourceSettings'];
-	const credentialCount =
-		sourceSettings && typeof sourceSettings === 'object'
-			? Object.values(sourceSettings).reduce(
-					(n, v) => n + (v && typeof v === 'object' ? Object.keys(v).length : 0),
-					0
-				)
-			: 0;
-	return {
-		library: count('library'),
-		categories: count('categories'),
-		progress: count('progress'),
-		settings: count('settings'),
-		sourceSettings: credentialCount
-	};
-}
-
 function BackupResultView({ result }: { result: BackupRestoreResponse }) {
 	const { t } = useTranslation();
 	return (
@@ -1837,6 +1810,7 @@ function SuwayomiImportResultView({ result }: { result: SuwayomiImportResponse }
 
 function BackupSection() {
 	const { t } = useTranslation();
+	const previewBackup = usePreviewBackup();
 	const restore = useRestoreBackup();
 	const fileRef = useRef<HTMLInputElement>(null);
 	const [preview, setPreview] = useState<BackupPreview | null>(null);
@@ -1925,26 +1899,15 @@ function BackupSection() {
 		// Clear value so picking the same file again still fires change
 		e.currentTarget.value = '';
 		if (!file) return;
-		let doc: unknown;
 		try {
-			doc = JSON.parse(await file.text());
-		} catch {
-			pushToast(t('settings.invalidBackupJson'));
-			return;
+			// The server gunzips/validates a rolled-back dry run, so the browser never parses the whole backup
+			const report = await previewBackup.mutateAsync(file);
+			setPreview(backupPreviewFromReport(file, report));
+			setPicked(sections.map((s) => s.key));
+			setResult(null);
+		} catch (err) {
+			pushToast(describeBackupError(err, t));
 		}
-		const version = (doc as { version?: unknown } | null)?.version;
-		if (version !== 1) {
-			pushToast(t('settings.unsupportedBackupVersion', { version: typeof version === 'number' ? version : t('settings.versionMissing') }));
-			return;
-		}
-		const createdAt = (doc as { createdAt?: unknown }).createdAt;
-		setPreview({
-			doc,
-			createdAt: typeof createdAt === 'number' ? createdAt : null,
-			counts: previewCounts(doc as Record<string, unknown>)
-		});
-		setPicked(sections.map((s) => s.key));
-		setResult(null);
 	}
 
 	function toggle(key: string, on: boolean) {
@@ -1954,10 +1917,10 @@ function BackupSection() {
 	async function confirmRestore() {
 		if (!preview || picked.length === 0) return;
 		try {
-			const res = await restore.mutateAsync({ doc: preview.doc, sections: picked });
+			const res = await restore.mutateAsync({ file: preview.file, sections: picked });
 			setResult(res);
-		} catch {
-			// api() already popped an error toast
+		} catch (err) {
+			pushToast(describeBackupError(err, t));
 		}
 	}
 
@@ -1976,14 +1939,14 @@ function BackupSection() {
 					<Download size={15} />
 					{t('settings.downloadBackup')}
 				</a>
-				<Button onClick={() => fileRef.current?.click()}>
+				<Button loading={previewBackup.isPending} onClick={() => fileRef.current?.click()}>
 					<Upload size={15} />
 					{t('settings.uploadBackup')}
 				</Button>
 				<input
 					ref={fileRef}
 					type="file"
-					accept="application/json,.json"
+					accept="application/json,application/gzip,.json,.json.gz"
 					hidden
 					onChange={(e) => void onFile(e)}
 				/>

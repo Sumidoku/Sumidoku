@@ -148,6 +148,9 @@ export type BackupProgress = {
 };
 
 export type BackupRestoreResponse = {
+	version: 1;
+	createdAt: number;
+	dryRun: boolean;
 	restored: {
 		library: number;
 		categories: number;

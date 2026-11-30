@@ -182,8 +182,7 @@ async fn preview_and_apply_from_another_source() {
 	assert_eq!(lock_provider(&body["manga"], "title"), Some(&other_lock));
 
 	// The same reference survives into a backup document
-	let (status, doc) = request(&app, "GET", "/api/v1/backups/document", None).await;
-	assert_eq!(status, StatusCode::OK);
+	let doc = common::export_backup_doc(&app).await;
 	let entry = doc["library"]
 		.as_array()
 		.expect("manga entries")
@@ -397,8 +396,7 @@ async fn backup_document_round_trips_metadata_locks() {
 	assert_eq!(status, StatusCode::OK);
 
 	let key = detail(&app, manga_id).await["key"].as_str().expect("key").to_string();
-	let (status, doc) = request(&app, "GET", "/api/v1/backups/document", None).await;
-	assert_eq!(status, StatusCode::OK);
+	let doc = common::export_backup_doc(&app).await;
 	let entry = doc["library"]
 		.as_array()
 		.expect("library entries")

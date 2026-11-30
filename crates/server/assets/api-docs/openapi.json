@@ -4973,15 +4973,16 @@
           "backups"
         ],
         "operationId": "exportBackup",
-        "summary": "Export the admin's backup JSON attachment",
-        "description": "The export includes the admin's complete state, including global and source settings.",
+        "summary": "Export the admin's compressed backup attachment",
+        "description": "Streams a gzip-compressed BackupDoc v1 (.json.gz) with the admin's complete state, including global and source settings.",
         "responses": {
           "200": {
-            "description": "Backup attachment with Content-Disposition",
+            "description": "Gzip-compressed backup attachment (.json.gz) with Content-Disposition",
             "content": {
-              "application/json": {
+              "application/gzip": {
                 "schema": {
-                  "$ref": "#/components/schemas/BackupDoc"
+                  "type": "string",
+                  "format": "binary"
                 }
               }
             }
@@ -4999,7 +5000,7 @@
           "backups"
         ],
         "operationId": "importBackup",
-        "summary": "Validate and restore a Sumidoku backup document",
+        "summary": "Validate and restore a Sumidoku backup (.json.gz or legacy .json)",
         "parameters": [
           {
             "name": "sections",
@@ -5008,11 +5009,26 @@
               "type": "string"
             },
             "description": "Comma-separated library,categories,progress,settings,sourceSettings. Omission selects all."
+          },
+          {
+            "name": "dryRun",
+            "in": "query",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            },
+            "description": "Validate and run the restore, then roll it back and report the counts without writing."
           }
         ],
         "requestBody": {
           "required": true,
           "content": {
+            "application/gzip": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            },
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/BackupDoc"
@@ -11090,7 +11106,7 @@
         "required": [
           "version"
         ],
-        "description": "Portable backup version 1. Import defaults omitted arrays and maps to empty; export includes every field. Source settings can contain credentials.",
+        "description": "Portable backup version 1. New exports wrap this JSON document in gzip (.json.gz) and stream it record by record; import accepts both gzip and plain JSON. Import defaults omitted arrays and maps to empty; export includes every field. Source settings can contain credentials.",
         "properties": {
           "version": {
             "type": "integer",
@@ -11151,10 +11167,27 @@
       "BackupRestoreResponse": {
         "type": "object",
         "required": [
+          "version",
+          "createdAt",
+          "dryRun",
           "restored",
           "warnings"
         ],
         "properties": {
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "enum": [
+              1
+            ]
+          },
+          "createdAt": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "dryRun": {
+            "type": "boolean"
+          },
           "restored": {
             "type": "object",
             "required": [

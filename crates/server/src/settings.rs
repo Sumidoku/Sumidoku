@@ -259,11 +259,19 @@ pub(crate) async fn values(pool: &SqlitePool, keys: &[&str]) -> ApiResult<HashMa
 		.collect())
 }
 
+/// Streams every stored row as raw JSON text on the caller's connection or transaction
+pub(crate) fn stream_all<'e, E>(
+	db: E,
+) -> impl futures_util::Stream<Item = Result<(String, String), sqlx::Error>> + 'e
+where
+	E: Executor<'e, Database = Sqlite> + 'e,
+{
+	sqlx::query_as("SELECT key, value FROM setting ORDER BY key").fetch(db)
+}
+
 /// Every stored row as raw JSON text, for the settings API and backups
 pub(crate) async fn all(pool: &SqlitePool) -> ApiResult<Vec<(String, String)>> {
-	Ok(sqlx::query_as("SELECT key, value FROM setting ORDER BY key")
-		.fetch_all(pool)
-		.await?)
+	Ok(futures_util::TryStreamExt::try_collect(stream_all(pool)).await?)
 }
 
 /// Writes a key known only at runtime, for the settings API and backup restore

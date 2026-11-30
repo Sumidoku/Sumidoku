@@ -1094,13 +1094,29 @@ no alias is derived from migration text.
   The web UI exposes the admin-wide toggle in Settings (`SettingsPage.tsx`) and
   the per-manga toggle as an icon button in the detail header
   (`MangaDetailPage.tsx`).
-- Backup export/import (`api/backup.rs`): `GET /api/v1/backups/document` answers one
-  JSON document (a `Content-Disposition` attachment) with the admin's portable
+- Backup export/import (`api/backup.rs`, `api/backup/stream.rs`): `GET /api/v1/backups/document`
+  streams a gzip-compressed JSON attachment (`sumidoku-backup-<yyyymmdd>.json.gz`,
+  `application/gzip`) with the admin's portable
   reader state: library rows and metadata, categories with membership, reading
   progress, app settings and source settings, plus source identity (key, name,
-  version and a best-effort repo URL). `POST /api/v1/backups/document` restores into the
+  version and a best-effort repo URL). `write_backup_gzip` serializes BackupDoc
+  v1 record by record from SQL cursors inside one read transaction through an
+  async gzip encoder into a bounded pipe (`Body::from_stream`), so neither
+  export nor a slow download buffers the whole backup in memory.
+  `POST /api/v1/backups/document` restores into the
   same owner state, optionally limited by `?sections=` to some of `library`,
-  `categories`, `progress`, `settings`, `sourceSettings`. Restore upserts by natural key — source
+  `categories`, `progress`, `settings`, `sourceSettings`. Uploads (capped at
+  64 MiB compressed) are spooled to a temp file under `config_dir` before the
+  write transaction starts, then sniffed by magic bytes: gzip (`1f 8b`) is
+  gunzipped and parsed one record at a time on a blocking thread
+  (`stream::parse_gzip_backup`, 512 MiB decompressed cap) feeding a bounded
+  channel into the single write transaction (`import_backup_gzip`, requiring
+  `library` before `categories`/`progress`), while plain JSON takes the
+  buffered legacy reader (`import_backup_doc`, arbitrary field order).
+  `?dryRun=true` runs the same validation and transaction and rolls it back,
+  reporting `version`, `createdAt`, `dryRun`, `restored` counts and `warnings`;
+  the web UI previews uploads with it and sends the `File` itself on confirm.
+  Restore upserts by natural key — source
   key + manga key, chapter key, category name — inside one SQLite
   transaction; an unknown `version` or an invalid row answers 400 with the
   database untouched. Entries naming a source that is not installed are
@@ -1125,8 +1141,8 @@ no alias is derived from migration text.
   API-key fingerprints and session-token hashes are neither exported nor
   restored; imports preserve the target's existing admin credentials, so a new
   instance requires its own admin password and newly created API keys.
-  The construction (`build_backup_doc`) and the restore execution
-  (`import_backup_doc`) are shared with the scheduler and the
+  The streaming writer (`write_backup_gzip`) and the restore entry
+  (`import_backup_file`) are shared with the scheduler and the
   restore-from-list endpoint below, so a scheduled file is the same
   document an admin's GET handler serves.
 - Aidoku backup import (`api/aidoku_backup.rs`):
@@ -1225,20 +1241,21 @@ no alias is derived from migration text.
   `backup.*` keys from the `setting` table and, when `backup.enabled` is
   set and the run is overdue — no `backup.last_run` yet, or more than
   `backup.interval_hours` since it — writes
-  `sumidoku-backup-<yyyymmdd-HHMMSS>.json` (UTC) to the backup dir through
+  `sumidoku-backup-<yyyymmdd-HHMMSS>.json.gz` (UTC) to the backup dir through
   a tmp+rename swap, stamps `backup.last_run`, and prunes. The scheduled
-  document is always built as the built-in admin: a server-side full
+  document is always built as the built-in admin: a streamed server-side full
   export (global settings and source settings included). The
   first tick doubles as the startup overdue check. Pruning keeps the newest
-  `max(backup.retention_count, 1)` files by name order — the newest file
+  `max(backup.retention_count, 1)` files by timestamp then name — the newest file
   is never deleted, even at retention 0 — and ignores files not matching
-  the name pattern. Each setting resolves env (`SUMIDOKU_BACKUP_ENABLED` /
+  the name pattern (`.json.gz` and legacy `.json` both match, `.tmp` does not).
+  Each setting resolves env (`SUMIDOKU_BACKUP_ENABLED` /
   `_INTERVAL_HOURS` / `_RETENTION_COUNT` / `_DIR`) over the `setting`
   table over the built-in defaults (disabled, 24h, keep 10,
   `<config_dir>/backups`). `GET /api/v1/backups/files` lists the dir
   (name/size/createdAt, newest first, plus the effective `dir`);
-  `POST /api/v1/backups/files/restore` reads a listed file server-side and runs
-  it through `import_backup_doc`, accepting only names that match the
+  `POST /api/v1/backups/files/restore` streams a listed file server-side through
+  `import_backup_file` (gzip or legacy JSON), accepting only names that match the
   backup pattern (everything else, `..` included, is a 400; a
   well-shaped but missing file is a 404).
 - Downloads (`download/mod.rs`): serial within a source, parallel across

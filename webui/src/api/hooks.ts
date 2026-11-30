@@ -1089,14 +1089,27 @@ export function mergeServerSettings(
 	} as ServerSettings;
 }
 
-/** Restoring a backup: any section may change, so invalidate everything */
+/** Dry-run preview of an uploaded backup (.json.gz or legacy .json): validates on the server without keeping the file in browser memory */
+export function usePreviewBackup() {
+	return useMutation({
+		mutationFn: (file: File) =>
+			api<BackupRestoreResponse>('/backups/document?dryRun=true', {
+				method: 'POST',
+				body: file,
+				silent: true
+			})
+	});
+}
+
+/** Restoring an uploaded backup file: any section may change, so invalidate everything */
 export function useRestoreBackup() {
 	const qc = useQueryClient();
 	return useMutation({
-		mutationFn: ({ doc, sections }: { doc: unknown; sections: string[] }) =>
+		mutationFn: ({ file, sections }: { file: File; sections: string[] }) =>
 			api<BackupRestoreResponse>(`/backups/document?sections=${sections.join(',')}`, {
 				method: 'POST',
-				body: doc
+				body: file,
+				silent: true
 			}),
 		onSuccess: () => qc.invalidateQueries()
 	});

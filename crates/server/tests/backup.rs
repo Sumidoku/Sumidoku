@@ -82,7 +82,7 @@ async fn seed_full(app: &Router) {
 	assert_eq!(status, StatusCode::OK);
 }
 
-/// Exports and validates the response header contract, returning the parsed backup document
+/// Exports and validates the compressed attachment contract, returning the parsed backup document
 async fn export_doc(app: &Router) -> Value {
 	let (status, headers, bytes) = request_full(app, "GET", "/api/v1/backups/document", None).await;
 	assert_eq!(status, StatusCode::OK);
@@ -90,17 +90,20 @@ async fn export_doc(app: &Router) -> Value {
 		.get("content-type")
 		.and_then(|v| v.to_str().ok())
 		.expect("content-type");
-	assert!(content_type.starts_with("application/json"), "content-type: {content_type}");
+	assert!(content_type.starts_with("application/gzip"), "content-type: {content_type}");
 	let disposition = headers
 		.get("content-disposition")
 		.and_then(|v| v.to_str().ok())
 		.expect("content-disposition");
 	assert!(
 		disposition.starts_with("attachment; filename=\"sumidoku-backup-")
-			&& disposition.ends_with(".json\""),
+			&& disposition.ends_with(".json.gz\""),
 		"content-disposition: {disposition}"
 	);
-	serde_json::from_slice(&bytes).expect("backup json")
+	assert!(bytes.starts_with(&[0x1f, 0x8b]), "backup must be gzip-compressed");
+	let plain = common::decode_backup_bytes(&bytes);
+	assert!(bytes.len() < plain.len(), "gzip should shrink repetitive JSON");
+	serde_json::from_slice(&plain).expect("backup json")
 }
 
 /// Fresh instance B: the fixture source is in place (installed via scan), everything else empty
@@ -174,7 +177,7 @@ async fn backup_keeps_admin_credentials_instance_local() {
 	)
 	.await;
 	assert_eq!(status, StatusCode::OK);
-	let exported = String::from_utf8(bytes).expect("backup json");
+	let exported = String::from_utf8(common::decode_backup_bytes(&bytes)).expect("backup json");
 	let a_session_hash = sumidoku_server::auth::sha256_hex(&a_session);
 	for secret in [a_session.as_str(), a_session_hash.as_str(), a_key.as_str(), a_key_hash.as_str()] {
 		assert!(!exported.contains(secret), "backup contains an admin credential");
@@ -697,4 +700,236 @@ async fn sync_instance_id_stays_out_of_public_settings_and_backups() {
 		.await
 		.expect("restored instance id");
 	assert_eq!(after, before);
+}
+
+fn gzip_raw(raw: &[u8]) -> Vec<u8> {
+	use std::io::Write;
+	let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+	encoder.write_all(raw).expect("write gzip");
+	encoder.finish().expect("finish gzip")
+}
+
+fn gzip_json(value: &Value) -> Vec<u8> {
+	gzip_raw(serde_json::to_vec(value).expect("json").as_slice())
+}
+
+fn parse_body(bytes: &[u8]) -> Value {
+	serde_json::from_slice(bytes).expect("json response")
+}
+
+async fn assert_no_spooled_uploads(app: &TestApp) {
+	let mut entries = tokio::fs::read_dir(app.tmp.path()).await.expect("read config dir");
+	while let Some(entry) = entries.next_entry().await.expect("next entry") {
+		let name = entry.file_name();
+		let name = name.to_string_lossy();
+		assert!(
+			!name.starts_with(".backup-upload-"),
+			"spooled upload {name} was not cleaned up"
+		);
+	}
+}
+
+#[tokio::test]
+async fn gzip_backup_streams_round_trip_and_dry_run_preview() {
+	let a = test_app().await;
+	seed_full(&a.app).await;
+	let expected = export_doc(&a.app).await;
+	let (status, _, compressed) = request_full(&a.app, "GET", "/api/v1/backups/document", None).await;
+	assert_eq!(status, StatusCode::OK);
+
+	let b = fresh_target().await;
+	let before = db_dump(&b.db_path).await;
+	// dryRun validates the gzip stream and reports the exact restore counts + createdAt without writing
+	let (status, _, bytes) = common::request_bytes(
+		&b.app,
+		"POST",
+		"/api/v1/backups/document?dryRun=true",
+		compressed.clone(),
+		"application/gzip",
+	)
+	.await;
+	let report = parse_body(&bytes);
+	assert_eq!(status, StatusCode::OK, "dry run failed: {report}");
+	assert_eq!(report["dryRun"], true);
+	assert_eq!(report["version"], 1);
+	assert_eq!(report["createdAt"], expected["createdAt"]);
+	assert_eq!(report["restored"]["library"], 1);
+	assert_eq!(report["restored"]["categories"], 2);
+	assert_eq!(report["restored"]["progress"], 2);
+	assert!(report["restored"]["settings"].as_i64().expect("settings") >= 2);
+	assert!(report["restored"]["sourceSettings"].as_i64().expect("source settings") >= 2);
+	assert_eq!(report["warnings"], json!([]));
+	assert_eq!(db_dump(&b.db_path).await, before, "dry run must not write");
+	assert_no_spooled_uploads(&b).await;
+
+	// Section-filtered dry run only applies the selected sections
+	let (status, _, bytes) = common::request_bytes(
+		&b.app,
+		"POST",
+		"/api/v1/backups/document?dryRun=true&sections=settings",
+		compressed.clone(),
+		"application/octet-stream",
+	)
+	.await;
+	let report = parse_body(&bytes);
+	assert_eq!(status, StatusCode::OK, "{report}");
+	assert_eq!(report["restored"]["library"], 0);
+	assert_eq!(report["restored"]["categories"], 0);
+	assert_eq!(report["restored"]["progress"], 0);
+	assert!(report["restored"]["settings"].as_i64().expect("settings") >= 2);
+	assert_eq!(report["restored"]["sourceSettings"], 0);
+	assert_eq!(db_dump(&b.db_path).await, before);
+	assert_no_spooled_uploads(&b).await;
+
+	// Real gzip import applies every section and matches the plain-JSON export field for field
+	let (status, _, bytes) = common::request_bytes(
+		&b.app,
+		"POST",
+		"/api/v1/backups/document",
+		compressed,
+		"application/gzip",
+	)
+	.await;
+	let report = parse_body(&bytes);
+	assert_eq!(status, StatusCode::OK, "gzip import failed: {report}");
+	assert_eq!(report["dryRun"], false);
+	assert_eq!(report["restored"], json!({
+		"library": 1,
+		"categories": 2,
+		"progress": 2,
+		"settings": report["restored"]["settings"],
+		"sourceSettings": report["restored"]["sourceSettings"],
+	}));
+	let restored = export_doc(&b.app).await;
+	assert_eq!(restored["library"], expected["library"]);
+	assert_eq!(restored["categories"], expected["categories"]);
+	assert_eq!(restored["progress"], expected["progress"]);
+	assert_eq!(restored["sourceSettings"], expected["sourceSettings"]);
+	let (_, settings) = request(&b.app, "GET", "/api/v1/settings", None).await;
+	assert_eq!(settings["backup.test"], "on");
+	assert_eq!(settings["backup.num"], 42);
+	assert_no_spooled_uploads(&b).await;
+}
+
+#[tokio::test]
+async fn gzip_backup_rolls_back_when_a_late_record_is_invalid() {
+	let a = test_app().await;
+	seed_full(&a.app).await;
+	let mut doc = export_doc(&a.app).await;
+	doc["categories"].as_array_mut().expect("categories").push(json!({
+		"name": "Broken at the end",
+		"sortOrder": 9,
+		"isDefault": false,
+		"includeInDownload": 7,
+		"manga": []
+	}));
+	let b = fresh_target().await;
+	let before = db_dump(&b.db_path).await;
+	let (status, _, bytes) = common::request_bytes(
+		&b.app,
+		"POST",
+		"/api/v1/backups/document",
+		gzip_json(&doc),
+		"application/gzip",
+	)
+	.await;
+	let body = parse_body(&bytes);
+	assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+	assert_eq!(body["error"]["code"], "bad_request");
+	assert_eq!(db_dump(&b.db_path).await, before, "late invalid record must roll back streamed writes");
+	assert_no_spooled_uploads(&b).await;
+}
+
+#[tokio::test]
+async fn gzip_backup_rejects_corrupt_version_and_out_of_order_streams() {
+	let b = fresh_target().await;
+	let before = db_dump(&b.db_path).await;
+
+	let mut corrupt = gzip_json(&json!({"version": 1, "library": []}));
+	let last = corrupt.len() - 1;
+	corrupt[last] ^= 0xff; // corrupt the gzip ISIZE trailer
+	let truncated = gzip_json(&json!({"version": 1, "library": []}))[..10].to_vec();
+
+	for (payload, label) in [
+		(corrupt, "corrupt trailer"),
+		(truncated, "truncated gzip"),
+		(gzip_json(&json!({"version": 2, "library": []})), "unsupported version"),
+		(gzip_json(&json!({"library": []})), "missing version"),
+		// Raw string because serde_json::Map sorts keys alphabetically
+		(
+			gzip_raw(br#"{"version":1,"progress":[],"library":[]}"#),
+			"progress before library",
+		),
+	] {
+		let (status, _, bytes) = common::request_bytes(
+			&b.app,
+			"POST",
+			"/api/v1/backups/document",
+			payload,
+			"application/gzip",
+		)
+		.await;
+		let body = parse_body(&bytes);
+		assert_eq!(status, StatusCode::BAD_REQUEST, "{label}: {body}");
+		assert_eq!(body["error"]["code"], "bad_request", "{label}");
+		assert_eq!(db_dump(&b.db_path).await, before, "{label} must not write");
+		assert_no_spooled_uploads(&b).await;
+	}
+}
+
+#[tokio::test]
+async fn gzip_backup_streams_large_library_with_bounded_upload_spool() {
+	let a = test_app().await;
+	let manga_id = register_example_manga(&a.app).await;
+	let pool = connect_db(&a.db_path).await;
+	let source_id: i64 = sqlx::query_scalar("SELECT source_id FROM manga WHERE id = ?")
+		.bind(manga_id)
+		.fetch_one(&pool)
+		.await
+		.expect("source id");
+	let mut tx = pool.begin().await.expect("begin seed");
+	for i in 0..2_000 {
+		sqlx::query(
+			"INSERT INTO manga (source_id, key, title, authors, artists, tags, status, content_rating, viewer, initialized, update_strategy, last_fetched_at, created_at)
+			 SELECT source_id, 'bulk-' || ? || '-' || key, title || ' ' || ?, authors, artists, tags, status, content_rating, viewer, 1, 0, 1, 1
+			 FROM manga WHERE id = ?",
+		)
+		.bind(i)
+		.bind(i)
+		.bind(manga_id)
+		.execute(&mut *tx)
+		.await
+		.expect("insert bulk manga");
+	}
+	sqlx::query(
+		"INSERT INTO manga_user (manga_id, user_id, in_library, in_library_at)
+		 SELECT id, 1, 1, 1700000000 FROM manga WHERE source_id = ? AND key LIKE 'bulk-%'",
+	)
+	.bind(source_id)
+	.execute(&mut *tx)
+	.await
+	.expect("shelve bulk manga");
+	tx.commit().await.expect("commit seed");
+	pool.close().await;
+
+	let (status, _, compressed) = request_full(&a.app, "GET", "/api/v1/backups/document", None).await;
+	assert_eq!(status, StatusCode::OK);
+	let plain = common::decode_backup_bytes(&compressed);
+	let doc: Value = serde_json::from_slice(&plain).expect("backup json");
+	assert_eq!(doc["library"].as_array().expect("library").len(), 2_000);
+	assert!(compressed.len() < plain.len() / 3, "repetitive bulk JSON should compress well");
+
+	let b = fresh_target().await;
+	let (status, _, bytes) = common::request_bytes(
+		&b.app,
+		"POST",
+		"/api/v1/backups/document",
+		compressed,
+		"application/gzip",
+	)
+	.await;
+	let report = parse_body(&bytes);
+	assert_eq!(status, StatusCode::OK, "{report}");
+	assert_eq!(report["restored"]["library"], 2_000);
+	assert_no_spooled_uploads(&b).await;
 }

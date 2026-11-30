@@ -956,8 +956,7 @@ async fn local_scan_clock_stays_out_of_backups() {
 		.await
 		.expect("seed scan clock");
 
-	let (status, mut doc) = request(&t.app, "GET", "/api/v1/backups/document", None).await;
-	assert_eq!(status, StatusCode::OK);
+	let mut doc = common::export_backup_doc(&t.app).await;
 	assert!(doc["settings"].get("local.last_scan_at").is_none(), "{doc}");
 	doc["settings"]["local.last_scan_at"] = json!(123);
 	let (status, body) = request(&t.app, "POST", "/api/v1/backups/document", Some(doc)).await;
