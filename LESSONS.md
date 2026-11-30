@@ -1,6 +1,24 @@
 <!-- reviewed-through: f4f4a3d (2026-10-30) -->
 # Lessons from merged work
 
+**Sniffing magic bytes with `BufReader::fill_buf` and then calling `into_inner`
+drops the buffered prefix.** `fill_buf` reads a whole buffer (8 KiB) from the
+underlying file or socket; `into_inner` discards whatever has not been consumed
+yet while the inner reader's cursor stays past it. Handing `into_inner()` to a
+gzip or JSON decoder therefore skips the header and the first kilobytes of
+payload. Pass the `BufReader` itself to the decoder so the sniffed bytes are
+replayed. When the wire format depends on field order or query spelling, pin
+those too: `serde_json::json!` sorts keys alphabetically (use a raw JSON string
+for out-of-order fixtures), and a query struct without
+`#[serde(rename_all = "camelCase")]` silently ignores `?dryRun=true`.
+- Evidence: 2026-11-29, the streaming `.json.gz` backup import sniffed `[0x1f,
+  0x8b]` with `fill_buf` and passed `into_inner()` to `GzDecoder`; every gzip
+  restore failed with `invalid gzip header` or `unexpected end of file`, while
+  the `?dryRun=true` preview ran a real import (`dryRun: false`) until
+  `ImportQuery` gained `camelCase`. `gzip_backup_streams_round_trip_and_dry_run_preview`,
+  `gzip_backup_rejects_corrupt_version_and_out_of_order_streams`, and
+  `restore_from_listed_backup` failed before the fixes and pass after them.
+
 **Dropping a `viewTransition` prop does not stop history-back cross-fades,
 and a CSS "fallback" entrance still runs inside a view transition.** React
 Router records every `viewTransition` navigation in `sessionStorage` and
