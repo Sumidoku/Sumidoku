@@ -1,17 +1,35 @@
 # Backup and imports
 
-All state portability flows through one versioned JSON document and two
-import paths for migrating from other readers. Every import is
+All state portability flows through one versioned backup document — written
+as gzip-compressed JSON (`.json.gz`) and streamed record by record — plus
+two import paths for migrating from other readers. Every import is
 transactional and reports what it skipped and why.
 
 ## Full backup (export / import)
 
-`GET /api/v1/backups/document` downloads the built-in admin's portable reader
+`GET /api/v1/backups/document` streams the built-in admin's portable reader
 state — library membership and manga metadata, categories, reading progress,
-app settings and source settings — as one JSON document with a `version` field
-(currently `1`; unknown versions are rejected with `400`).
+app settings and source settings — as `sumidoku-backup-<yyyymmdd>.json.gz`
+(`application/gzip`). Decompressing it yields the BackupDoc JSON object with
+its `version` field (currently `1`). Both export and import process one row
+at a time between SQLite and a gzip stream, so memory use stays flat
+regardless of library size (`gunzip -c <file> | jq` inspects a backup
+manually). Exports run inside a single read transaction so all sections come
+from one consistent snapshot.
+
 `POST /api/v1/backups/document` imports it into the same owner state, optionally
 limited with `?sections=library,categories,progress,settings,sourceSettings`.
+The container is sniffed by magic bytes: gzip (`1f 8b`) is decompressed and
+parsed incrementally on a blocking thread and applied record by record (in
+canonical section order, `library` before `categories`/`progress`), while
+legacy plain-JSON backups remain accepted unchanged. Uploads are capped at
+64 MiB compressed and 512 MiB decompressed, and are spooled to a temporary
+file first so a slow upload never holds the database write lock.
+`?dryRun=true` runs the same validation and single transaction and rolls it
+back, returning `version`, `createdAt`, `dryRun`, `restored` per-section
+counts and `warnings` without writing; the web UI uses this for the
+upload preview and then sends the selected file itself on confirm, so the
+browser never parses the whole backup into memory.
 Import
 upserts by natural key (source key + manga key, chapter key, category
 name) inside a single transaction, so a failed or invalid backup leaves
@@ -58,9 +76,10 @@ override for headless deployments:
 | `backup.dir` | `SUMIDOKU_BACKUP_DIR` | `<config>/backups` | destination directory |
 
 When enabled, a background task writes
-`sumidoku-backup-<yyyymmdd-HHMMSS>.json` (UTC) every interval — a
-server-side full export built as the built-in admin, the same document an
-admin's `GET /api/v1/backups/document` serves — stamps `backup.last_run`, and
+`sumidoku-backup-<yyyymmdd-HHMMSS>.json.gz` (UTC) every interval — a
+streamed server-side full export built as the built-in admin, the same
+format an admin's `GET /api/v1/backups/document` serves — through a
+tmp+rename swap, stamps `backup.last_run`, and
 deletes files beyond the retention count, oldest first; the newest file is
 never deleted, even with `backup.retention_count = 0`. At startup, if more
 than one interval elapsed since `backup.last_run` (or no backup was ever
@@ -68,7 +87,8 @@ taken), one backup runs immediately, so downtime does not leave a gap.
 `backup.last_run` lives in `server_state`, so no settings write can change it
 and saving an unrelated setting cannot replay an older timestamp.
 `GET /api/v1/backups/files` lists the files (name, size, creation time, newest
-first); `POST /api/v1/backups/files/restore` with `{"name": "<file>"}` restores
+first, including existing legacy `.json` scheduled backups);
+`POST /api/v1/backups/files/restore` with `{"name": "<file>"}` streams
 one through the same validated import path as the upload endpoint, and the
 settings page lists them with a restore action.
 

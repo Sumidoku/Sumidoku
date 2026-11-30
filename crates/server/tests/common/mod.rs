@@ -238,6 +238,27 @@ pub async fn test_app_with_sources(extra: &[(&str, &str, PathBuf)]) -> TestApp {
 	TestApp::new(app, tmp, db_path)
 }
 
+/// Gunzips a `.json.gz` backup payload, or passes legacy plain JSON bytes through unchanged
+pub fn decode_backup_bytes(bytes: &[u8]) -> Vec<u8> {
+	use std::io::Read;
+	if bytes.starts_with(&[0x1f, 0x8b]) {
+		let mut out = Vec::new();
+		flate2::read::GzDecoder::new(bytes)
+			.read_to_end(&mut out)
+			.expect("gunzip backup");
+		out
+	} else {
+		bytes.to_vec()
+	}
+}
+
+/// GETs `/api/v1/backups/document` and returns the decompressed BackupDoc JSON
+pub async fn export_backup_doc(app: &Router) -> Value {
+	let (status, _, bytes) = request_full(app, "GET", "/api/v1/backups/document", None).await;
+	assert_eq!(status, StatusCode::OK);
+	serde_json::from_slice(&decode_backup_bytes(&bytes)).expect("backup json")
+}
+
 pub async fn request(app: &Router, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Value) {
 	let (status, _, bytes) = request_full(app, method, path, body).await;
 	let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);

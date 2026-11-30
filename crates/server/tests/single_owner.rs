@@ -206,8 +206,16 @@ async fn admin_settings_and_backup_cover_every_section() {
 	.await;
 	assert_eq!(status, StatusCode::OK);
 
-	let (status, mut doc) = as_admin(&app, &admin, "GET", "/api/v1/backups/document", None).await;
+	let (status, _, bytes) = request_with_headers(
+		&app,
+		"GET",
+		"/api/v1/backups/document",
+		None,
+		&[("authorization", admin.as_str())],
+	)
+	.await;
 	assert_eq!(status, StatusCode::OK);
+	let mut doc: Value = serde_json::from_slice(&common::decode_backup_bytes(&bytes)).expect("backup json");
 	assert_eq!(doc["library"].as_array().expect("library").len(), 1);
 	assert_eq!(doc["categories"].as_array().expect("categories").len(), 1);
 	assert_eq!(doc["progress"].as_array().expect("progress").len(), 1);

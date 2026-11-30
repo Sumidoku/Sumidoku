@@ -1,7 +1,7 @@
 //! Scheduled automatic backups: writes on the backup.* setting cadence, prunes by retention count, catches up overdue runs at startup.
-//! The document is built with api::backup::build_backup_doc, the same shape as the GET /api/v1/backups/document export.
+//! The document is streamed as gzip-compressed BackupDoc v1 (.json.gz) by api::backup::write_backup_gzip, the same format GET /api/v1/backups/document serves.
 
-use crate::api::backup::build_backup_doc;
+use crate::api::backup::write_backup_gzip;
 use crate::config::Config;
 use crate::error::{ApiError, ApiResult};
 use crate::model::unix_now;
@@ -65,22 +65,30 @@ impl BackupScheduler {
 	}
 
 	async fn write_backup(&self, settings: &BackupSettings) -> ApiResult<PathBuf> {
-		// Scheduled backup is a server-side full export built with the built-in admin identity
-		let doc = build_backup_doc(&self.pool).await?;
-		let body = serde_json::to_vec(&doc)?;
 		tokio::fs::create_dir_all(&settings.dir)
 			.await
 			.map_err(|e| ApiError::internal(format!("create backup dir: {e}")))?;
 		let name = format!(
-			"sumidoku-backup-{}.json",
+			"sumidoku-backup-{}.json.gz",
 			chrono::Utc::now().format("%Y%m%d-%H%M%S")
 		);
 		let path = settings.dir.join(&name);
-		// Write a temp file then rename: a crash midway must not leave a half-written .json the list would treat as restorable
+		// Write a temp file then rename: a crash midway must not leave a half-written .json.gz the list would treat as restorable
 		let tmp = settings.dir.join(format!("{name}.tmp"));
-		tokio::fs::write(&tmp, &body)
-			.await
-			.map_err(|e| ApiError::internal(format!("write backup: {e}")))?;
+		let written = async {
+			let file = tokio::fs::File::create(&tmp)
+				.await
+				.map_err(|e| ApiError::internal(format!("write backup: {e}")))?;
+			write_backup_gzip(&self.pool, file).await
+		}
+		.await;
+		let bytes = match written {
+			Ok(bytes) => bytes,
+			Err(e) => {
+				let _ = tokio::fs::remove_file(&tmp).await;
+				return Err(e);
+			}
+		};
 		tokio::fs::rename(&tmp, &path)
 			.await
 			.map_err(|e| ApiError::internal(format!("rename backup: {e}")))?;
@@ -93,7 +101,7 @@ impl BackupScheduler {
 				0
 			}
 		};
-		tracing::info!(path = %path.display(), bytes = body.len() as u64, pruned, "backup written");
+		tracing::info!(path = %path.display(), bytes, pruned, "backup written");
 		Ok(path)
 	}
 }
@@ -155,10 +163,13 @@ pub async fn backups_dir(pool: &SqlitePool, config: &Config) -> ApiResult<PathBu
 	Ok(config.default_backups_dir())
 }
 
-/// Accepts only sumidoku-backup-<yyyymmdd>-<HHMMSS>.json (UTC); returns the timestamp from the file name.
+/// Accepts sumidoku-backup-<yyyymmdd>-<HHMMSS>.json.gz and legacy .json (UTC); returns the timestamp from the file name.
 /// The restore endpoint uses it as a file-name whitelist: the pattern anchors both ends, so ".." can never match
 pub fn parse_backup_name(name: &str) -> Option<i64> {
-	let stamp = name.strip_prefix("sumidoku-backup-")?.strip_suffix(".json")?;
+	let rest = name.strip_prefix("sumidoku-backup-")?;
+	let stamp = rest
+		.strip_suffix(".json.gz")
+		.or_else(|| rest.strip_suffix(".json"))?;
 	let dt = chrono::NaiveDateTime::parse_from_str(stamp, "%Y%m%d-%H%M%S").ok()?;
 	Some(dt.and_utc().timestamp())
 }
@@ -195,8 +206,8 @@ pub async fn list_backup_files(dir: &Path) -> ApiResult<Vec<BackupFileInfo>> {
 			created_at,
 		});
 	}
-	// With the fixed format, name order is time order
-	out.sort_by(|a, b| b.name.cmp(&a.name));
+	// Timestamp prefix orders both .json.gz and legacy .json by time; the name breaks same-second ties deterministically
+	out.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.name.cmp(&a.name)));
 	Ok(out)
 }
 

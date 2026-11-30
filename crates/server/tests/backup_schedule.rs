@@ -90,8 +90,10 @@ async fn scheduled_backup_runs_and_respects_due() {
 	let at = wait_for_last_run(&pool, Duration::from_secs(5)).await;
 	task.abort();
 
+	assert!(names[0].ends_with(".json.gz"), "new backups use .json.gz: {names:?}");
 	let bytes = std::fs::read(dir.join(&names[0])).expect("read backup");
-	let doc: Value = serde_json::from_slice(&bytes).expect("backup json");
+	assert!(bytes.starts_with(&[0x1f, 0x8b]), "scheduled backup is gzip");
+	let doc: Value = serde_json::from_slice(&common::decode_backup_bytes(&bytes)).expect("backup json");
 	assert_eq!(doc["version"], 1);
 	assert!(doc["createdAt"].is_i64());
 	for key in [
@@ -141,7 +143,8 @@ async fn scheduled_backup_matches_export_and_lists() {
 
 	let (status, _, body) = request_full(&app.app, "GET", "/api/v1/backups/document", None).await;
 	assert_eq!(status, StatusCode::OK);
-	let mut from_http: Value = serde_json::from_slice(&body).expect("http json");
+	let mut from_http: Value =
+		serde_json::from_slice(&common::decode_backup_bytes(&body)).expect("http json");
 
 	let pool = connect_db(&app.db_path).await;
 	let scheduler = BackupScheduler::new(pool, base_config(&app.tmp));
@@ -156,7 +159,9 @@ async fn scheduled_backup_matches_export_and_lists() {
 		assert!(line.contains(field), "missing {field:?} in {line}");
 	}
 	assert!(line.contains(&format!("bytes={}", bytes.len())), "backup size missing: {line}");
-	let mut from_file: Value = serde_json::from_slice(&bytes).expect("file json");
+	assert!(path.extension().is_some_and(|ext| ext == "gz"));
+	let mut from_file: Value =
+		serde_json::from_slice(&common::decode_backup_bytes(&bytes)).expect("file json");
 
 	// createdAt is each document's own construction time; with it removed the two documents match field by field
 	from_file.as_object_mut().expect("object").remove("createdAt");
@@ -187,10 +192,10 @@ async fn prune_keeps_newest_and_ignores_foreign_files() {
 	std::fs::create_dir_all(&dir).expect("mkdir");
 	let ours = [
 		"sumidoku-backup-20260101-090000.json",
-		"sumidoku-backup-20260102-090000.json",
+		"sumidoku-backup-20260102-090000.json.gz",
 		"sumidoku-backup-20260103-090000.json",
-		"sumidoku-backup-20260104-090000.json",
-		"sumidoku-backup-20260105-090000.json",
+		"sumidoku-backup-20260104-090000.json.gz",
+		"sumidoku-backup-20260105-090000.json.gz",
 	];
 	for name in ours {
 		std::fs::write(dir.join(name), b"{}").expect("write");
@@ -199,7 +204,10 @@ async fn prune_keeps_newest_and_ignores_foreign_files() {
 	let foreign = [
 		"notes.txt",
 		"sumidoku-backup-garbage.json",
-		"sumidoku-backup-20261301-090000.json",
+		"sumidoku-backup-garbage.json.gz",
+		"sumidoku-backup-20261301-090000.json.gz",
+		"sumidoku-backup-20260106-090000.json.gz.tmp",
+		"sumidoku-backup-20260106-090000.gz",
 	];
 	for name in foreign {
 		std::fs::write(dir.join(name), b"x").expect("write foreign");
@@ -304,15 +312,62 @@ async fn restore_from_listed_backup() {
 		assert_eq!(status, StatusCode::BAD_REQUEST, "name {bad:?}: {body}");
 		assert_eq!(body["error"]["code"], "bad_request");
 	}
-	// well-formed but nonexistent file → 404
-	let (status, _) = request(
+	for bad in [
+		"sumidoku-backup-20260101-090000.json.gz.tmp",
+		"sumidoku-backup-20260101-090000.gz",
+	] {
+		let (status, _) = request(
+			&app.app,
+			"POST",
+			"/api/v1/backups/files/restore",
+			Some(json!({"name": bad})),
+		)
+		.await;
+		assert_eq!(status, StatusCode::BAD_REQUEST, "name {bad:?}");
+	}
+	// well-formed but nonexistent file → 404 (both extensions)
+	for missing in [
+		"sumidoku-backup-19990101-000000.json",
+		"sumidoku-backup-19990101-000000.json.gz",
+	] {
+		let (status, _) = request(
+			&app.app,
+			"POST",
+			"/api/v1/backups/files/restore",
+			Some(json!({"name": missing})),
+		)
+		.await;
+		assert_eq!(status, StatusCode::NOT_FOUND);
+	}
+
+	// A legacy plain-JSON scheduled backup sitting next to the new .json.gz file still lists and restores
+	let legacy_name = "sumidoku-backup-20200101-000000.json";
+	let legacy_json = serde_json::to_vec(&json!({
+		"version": 1,
+		"createdAt": 1_577_836_800_i64,
+		"settings": {"backup.test": "legacy-on"}
+	}))
+	.expect("legacy json");
+	std::fs::write(app.tmp.path().join("backups").join(legacy_name), legacy_json).expect("write legacy");
+	let (status, body) = request(&app.app, "GET", "/api/v1/backups/files", None).await;
+	assert_eq!(status, StatusCode::OK);
+	let names: Vec<&str> = body["files"]
+		.as_array()
+		.expect("files")
+		.iter()
+		.map(|f| f["name"].as_str().expect("name"))
+		.collect();
+	assert_eq!(names, vec![name.as_str(), legacy_name]);
+	let (status, body) = request(
 		&app.app,
 		"POST",
 		"/api/v1/backups/files/restore",
-		Some(json!({"name": "sumidoku-backup-19990101-000000.json"})),
+		Some(json!({"name": legacy_name})),
 	)
 	.await;
-	assert_eq!(status, StatusCode::NOT_FOUND);
+	assert_eq!(status, StatusCode::OK, "legacy restore failed: {body}");
+	let (_, settings) = request(&app.app, "GET", "/api/v1/settings", None).await;
+	assert_eq!(settings["backup.test"], "legacy-on");
 }
 
 #[tokio::test]
