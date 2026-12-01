@@ -1,6 +1,45 @@
 <!-- reviewed-through: f4f4a3d (2026-10-30) -->
 # Lessons from merged work
 
+**When a parser upgrade accepts more input, an all-`#[serde(default)]` struct
+turns a format error into a silent 200 OK.** `plist` 1.10.5 ended unquoted
+ASCII strings at `}`, so `{"version":1}` parsed as the ASCII plist
+`{"version": ":1"}`; because every `AibBackup` field defaults, deserializing
+produced an empty backup and the Aidoku import returned 200 instead of 400.
+Gate a single-format upload on its magic bytes (`bplist00` for Aidoku `.aib`)
+before calling a multi-format decoder, and test empty ASCII (`{}`) and XML
+plists alongside garbage bytes.
+- Evidence: 2026-12-01, #665 (`plist` 1.10.3 → 1.10.5) failed
+  `import_aidoku_rejects_invalid_input` with `json is not plist: {"dryRun":false,
+  "imported":{"categories":0,"library":0,"progress":0,"trackers":0},...}`
+  (`left: 200, right: 400`). Requiring `bplist00` in `import_aidoku_doc` and
+  extending the test to `{}`, an XML `<dict/>` and a truncated `bplist00`
+  turned it green; reverting `aidoku_backup.rs` reproduced the FAIL.
+
+**Path-based `std::fs::set_times` sets directory mtimes on Windows too; prefer
+it over `filetime::set_file_mtime`.** The earlier rule against
+`std::fs::File::set_modified` was about opening a `File` handle first:
+`File::open` on a directory fails on Windows, whereas `std::fs::set_times(path,
+FileTimes::new().set_modified(t))` opens with `FILE_FLAG_BACKUP_SEMANTICS`
+itself. `filetime` 0.2.30 deprecated its path helpers under `-D warnings`, so
+new tests should call `std::fs::set_times` directly instead of adding `filetime`.
+- Evidence: 2026-12-01, #665 (`filetime` 0.2.29 → 0.2.30) failed clippy with
+  `use of deprecated function filetime::set_file_mtime` in `source/cover.rs`,
+  `local_source.rs`, `local_home.rs` and `local_scan.rs`. Switching all four to
+  `std::fs::set_times` (which uses `FILE_FLAG_BACKUP_SEMANTICS` in std's Windows
+  backend) and dropping the `filetime` dev-dependency passed clippy `-D warnings`
+  and the full nextest suite.
+
+**Running bare `cargo fmt` in this repo rewrites the whole tree from tabs to
+spaces.** There is no `rustfmt.toml` and CI runs clippy, not `cargo fmt --check`,
+so rustfmt's default 4-space style reformats every crate including
+`vendor/aidoku`. Match the surrounding tab indentation by hand and check
+`git diff --stat` before committing; if `cargo fmt` runs, restore everything
+outside the intended diff.
+- Evidence: 2026-12-01, during #665 review `cargo fmt` touched 185 files across
+  `crates/` and `vendor/aidoku`; `git restore .` and re-applying the nine-file
+  diff with tabs kept the change scoped.
+
 **Sniffing magic bytes with `BufReader::fill_buf` and then calling `into_inner`
 drops the buffered prefix.** `fill_buf` reads a whole buffer (8 KiB) from the
 underlying file or socket; `into_inner` discards whatever has not been consumed

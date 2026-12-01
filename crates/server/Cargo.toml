@@ -68,7 +68,7 @@ tracing-appender = "0.2"
 embed-resource = "3"
 
 [target.'cfg(windows)'.dependencies]
-tray-icon = { version = "0.26", default-features = false }
+tray-icon = { version = "0.27", default-features = false }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_System_Console",
@@ -81,8 +81,6 @@ windows-sys = { version = "0.61", features = [
 
 [dev-dependencies]
 tempfile = "3"
-# test fixtures need cross-platform directory mtime manipulation (Windows rejects File::set_modified on dirs)
-filetime = "0.2"
 # local TLS+ALPN-h2 echo (the h2 negotiation test in routed.rs): rustls uses ring, consistent with
 # the backend reqwest already pulls in, and rcgen keeps only ring; all pure Rust, not in the release binary
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }

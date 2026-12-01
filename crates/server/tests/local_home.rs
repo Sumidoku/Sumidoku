@@ -18,12 +18,7 @@ fn write_page(dir: &Path, name: &str, bytes: &[u8]) {
 }
 
 fn set_dir_mtime(path: &Path, at: SystemTime) {
-	let secs = at
-		.duration_since(SystemTime::UNIX_EPOCH)
-		.expect("mtime after epoch")
-		.as_secs() as i64;
-	let ft = filetime::FileTime::from_unix_time(secs, 0);
-	filetime::set_file_mtime(path, ft).expect("set dir mtime");
+	std::fs::set_times(path, std::fs::FileTimes::new().set_modified(at)).expect("set dir mtime");
 }
 
 async fn local_app_with_tree<F: FnOnce(&Path)>(seed: F) -> TestApp {

@@ -238,6 +238,11 @@ pub async fn import_aidoku_backup(
 
 /// Validation + single-transaction import; dry-run takes the same execution path and rolls back instead of committing at the end, so the report matches a real run
 pub async fn import_aidoku_doc(state: &AppState, user_id: i64, body: &[u8], dry_run: bool) -> ApiResult<Value> {
+	// Aidoku writes .aib as a binary plist; without the magic check, ASCII or XML
+	// plists such as `{}` or `{"version":1}` decode into an all-default Backup.
+	if !body.starts_with(b"bplist00") {
+		return Err(ApiError::bad_request("invalid aidoku backup: expected a binary plist"));
+	}
 	let doc: AibBackup = plist::from_bytes(body)
 		.map_err(|e| ApiError::bad_request(format!("invalid aidoku backup: {e}")))?;
 

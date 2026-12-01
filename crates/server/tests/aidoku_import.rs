@@ -298,6 +298,12 @@ async fn import_aidoku_rejects_invalid_input() {
 	for (label, body) in [
 		("not a plist", b"garbage bytes".to_vec()),
 		("json is not plist", br#"{"version":1}"#.to_vec()),
+		("empty ascii dict is not a backup", b"{}".to_vec()),
+		(
+			"xml plist is not a binary backup",
+			b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict/></plist>".to_vec(),
+		),
+		("truncated binary plist", b"bplist00".to_vec()),
 	] {
 		let (status, resp) = {
 			let (status, _, bytes) = request_bytes(

@@ -5,7 +5,7 @@
 
 use std::cell::RefCell;
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -202,7 +202,7 @@ fn run(
 	};
 
 	let menu_url = url.clone();
-	MenuEvent::set_event_handler(Some(move |event: MenuEvent| match event.id.0.as_str() {
+	MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| match event.id.0.as_str() {
 		"open" => open_in_browser(&menu_url),
 		"logs" => {
 			if let Some(target) = &logs_target {
@@ -227,7 +227,7 @@ fn run(
 			let _ = shutdown.send(true);
 		}
 		_ => {}
-	}));
+	})));
 	TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
 		if let TrayIconEvent::Click {
 			button: MouseButton::Left,
