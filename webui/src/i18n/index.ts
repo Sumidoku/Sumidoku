@@ -72,7 +72,7 @@ export function translateApiError(
 	vars?: Record<string, unknown>
 ): string {
 	const key = `errors.${code}`;
-	return i18n.exists(key) ? i18n.t(key, vars) : serverMessage;
+	return i18n.exists(key) ? i18n.t(key, vars ?? {}) : serverMessage;
 }
 
 export default i18n;
