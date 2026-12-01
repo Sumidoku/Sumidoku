@@ -512,8 +512,8 @@ mod tests {
 		let path = dir.join(id.to_string());
 		std::fs::write(&path, b"img").unwrap();
 		std::fs::write(sidecar_path(&path), "image/jpeg").unwrap();
-		let at = filetime::FileTime::from_system_time(UNIX_EPOCH + Duration::from_secs(1_700_000_000 - age_secs));
-		filetime::set_file_mtime(&path, at).unwrap();
+		let at = UNIX_EPOCH + Duration::from_secs(1_700_000_000 - age_secs);
+		std::fs::set_times(&path, std::fs::FileTimes::new().set_modified(at)).unwrap();
 		path
 	}
 

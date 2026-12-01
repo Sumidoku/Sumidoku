@@ -316,9 +316,10 @@ async fn zero_page_chapters_are_not_reanalysed_until_their_manga_changes() {
 	);
 
 	write_cbz(&manga_dir.join("ch 1.cbz"), &[("1.png", b"zero-1-1")]);
-	let later = filetime::FileTime::from_unix_time(4_000_000_000, 0);
-	filetime::set_file_mtime(manga_dir.join("ch 1.cbz"), later).expect("archive mtime");
-	filetime::set_file_mtime(&manga_dir, later).expect("manga mtime");
+	let later = std::time::UNIX_EPOCH + std::time::Duration::from_secs(4_000_000_000);
+	let times = std::fs::FileTimes::new().set_modified(later);
+	std::fs::set_times(manga_dir.join("ch 1.cbz"), times).expect("archive mtime");
+	std::fs::set_times(&manga_dir, times).expect("manga mtime");
 	scan_and_settle(&t.app).await;
 	assert_eq!(page_count().await, 1, "a changed manga gets its zero-page chapters analysed again");
 }

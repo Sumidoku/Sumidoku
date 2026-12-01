@@ -539,12 +539,7 @@ async fn a_mid_scan_settings_write_applies_from_the_next_scan() {
 }
 
 fn set_dir_mtime(path: &std::path::Path, at: std::time::SystemTime) {
-	let dur = at.duration_since(std::time::UNIX_EPOCH).expect("mtime after epoch");
-	filetime::set_file_mtime(
-		path,
-		filetime::FileTime::from_unix_time(dur.as_secs() as i64, dur.subsec_nanos()),
-	)
-	.expect("set dir mtime");
+	std::fs::set_times(path, std::fs::FileTimes::new().set_modified(at)).expect("set dir mtime");
 }
 
 #[tokio::test]
