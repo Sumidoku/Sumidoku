@@ -82,8 +82,8 @@ async fn seed_full(app: &Router) {
 	assert_eq!(status, StatusCode::OK);
 }
 
-/// Exports and validates the compressed attachment contract, returning the parsed backup document
-async fn export_doc(app: &Router) -> Value {
+/// Exports and validates the compressed attachment contract, returning the gzip bytes and parsed backup document
+async fn export_gzip(app: &Router) -> (Vec<u8>, Value) {
 	let (status, headers, bytes) = request_full(app, "GET", "/api/v1/backups/document", None).await;
 	assert_eq!(status, StatusCode::OK);
 	let content_type = headers
@@ -103,7 +103,12 @@ async fn export_doc(app: &Router) -> Value {
 	assert!(bytes.starts_with(&[0x1f, 0x8b]), "backup must be gzip-compressed");
 	let plain = common::decode_backup_bytes(&bytes);
 	assert!(bytes.len() < plain.len(), "gzip should shrink repetitive JSON");
-	serde_json::from_slice(&plain).expect("backup json")
+	let doc = serde_json::from_slice(&plain).expect("backup json");
+	(bytes, doc)
+}
+
+async fn export_doc(app: &Router) -> Value {
+	export_gzip(app).await.1
 }
 
 /// Fresh instance B: the fixture source is in place (installed via scan), everything else empty
@@ -733,9 +738,9 @@ async fn assert_no_spooled_uploads(app: &TestApp) {
 async fn gzip_backup_streams_round_trip_and_dry_run_preview() {
 	let a = test_app().await;
 	seed_full(&a.app).await;
-	let expected = export_doc(&a.app).await;
-	let (status, _, compressed) = request_full(&a.app, "GET", "/api/v1/backups/document", None).await;
-	assert_eq!(status, StatusCode::OK);
+	// Upload the same export we compare against: each GET stamps a fresh createdAt, which can cross a second
+	let (compressed, expected) = export_gzip(&a.app).await;
+	assert!(expected["createdAt"].is_i64());
 
 	let b = fresh_target().await;
 	let before = db_dump(&b.db_path).await;

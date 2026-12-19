@@ -1,6 +1,21 @@
 <!-- reviewed-through: f4f4a3d (2026-10-30) -->
 # Lessons from merged work
 
+**A test that uploads a generated payload must derive its expected values from
+the bytes it sends, not from a second request.** Each
+`GET /api/v1/backups/document` stamps `createdAt` from `unix_now()`, so
+fetching once for `expected` and again for the gzip upload compares two
+different backups; whenever the clock crosses a second between them, an exact
+`createdAt` assertion fails by 1 even though both responses are correct. Have
+the export helper return the raw bytes and the parsed document from one call,
+and assert the field's type so two missing values cannot compare equal.
+- Evidence: 2026-12-19, `main` CI run 50452542293 (`acb26c0`) failed
+  `gzip_backup_streams_round_trip_and_dry_run_preview` with
+  `left: Number(1797660922), right: Number(1797660921)`. Inserting a 1.1s sleep
+  between the two exports reproduced the same 1-second mismatch locally;
+  switching the test to one `export_gzip` call returning `(bytes, doc)` passes
+  with a 1.1s delay between the export and the dry run.
+
 **When a parser upgrade accepts more input, an all-`#[serde(default)]` struct
 turns a format error into a silent 200 OK.** `plist` 1.10.5 ended unquoted
 ASCII strings at `}`, so `{"version":1}` parsed as the ASCII plist
