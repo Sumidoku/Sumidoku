@@ -1,6 +1,23 @@
 <!-- reviewed-through: f4f4a3d (2026-10-30) -->
 # Lessons from merged work
 
+**Screenshot retakes keep their seed and capture scripts in the repo, and
+capture light and dark in one pass.** #668's six README WebPs came from
+four ad-hoc scripts (cover and page generators, API seeder, headless
+Chrome capture) left only in a scratch directory that was later cleaned.
+Adding matching dark-mode twins the same day could not reproduce the
+artwork from the PR description alone: the scripts had to be recovered
+from session logs, together with two unrecorded post-seed fix-ups
+(refreshing Ch. 013's page list after generating its four pages, and
+re-touching each title's latest read chapter so History showed it instead
+of Ch. 001 after a same-second batch mark-read). Commit the generator,
+seeder and capture scripts (or a runnable recipe) with any screenshot
+retake, and capture both themes from the same seeded instance.
+- Evidence: 2026-12-19, Sumidoku/Sumidoku.github.io#1 and #670: #668's
+  scratch directory was gone; its scripts and fix-ups were reconstructed
+  from the session transcript to produce dark twins with identical covers,
+  Ch. 013 `P.2`, reader spread `2/4` and History chapters.
+
 **A test that uploads a generated payload must derive its expected values from
 the bytes it sends, not from a second request.** Each
 `GET /api/v1/backups/document` stamps `createdAt` from `unix_now()`, so
