@@ -10,31 +10,31 @@ Self-hosted manga server: Aidoku WASM and OPDS sources, REST API, shipped as a s
 <table>
   <tr>
     <td align="center" width="50%">
-      <a href="docs/images/library.webp"><img src="docs/images/library.webp" alt="Library"></a><br>
+      <a href="docs/images/library.webp"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/library-dark.webp"><img src="docs/images/library.webp" alt="Library"></picture></a><br>
       <sub>Library — categories, filters and unread badges</sub>
     </td>
     <td align="center" width="50%">
-      <a href="docs/images/manga-detail.webp"><img src="docs/images/manga-detail.webp" alt="Manga detail"></a><br>
+      <a href="docs/images/manga-detail.webp"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/manga-detail-dark.webp"><img src="docs/images/manga-detail.webp" alt="Manga detail"></picture></a><br>
       <sub>Manga detail — metadata, trackers and chapters</sub>
     </td>
   </tr>
   <tr>
     <td align="center">
-      <a href="docs/images/reader.webp"><img src="docs/images/reader.webp" alt="Reader"></a><br>
+      <a href="docs/images/reader.webp"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/reader-dark.webp"><img src="docs/images/reader.webp" alt="Reader"></picture></a><br>
       <sub>Reader — paged double-page spreads (RTL)</sub>
     </td>
     <td align="center">
-      <a href="docs/images/source-home.webp"><img src="docs/images/source-home.webp" alt="Source home"></a><br>
+      <a href="docs/images/source-home.webp"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/source-home-dark.webp"><img src="docs/images/source-home.webp" alt="Source home"></picture></a><br>
       <sub>Source home — continue reading and latest additions</sub>
     </td>
   </tr>
   <tr>
     <td align="center">
-      <a href="docs/images/history.webp"><img src="docs/images/history.webp" alt="History"></a><br>
+      <a href="docs/images/history.webp"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/history-dark.webp"><img src="docs/images/history.webp" alt="History"></picture></a><br>
       <sub>History — per-title reading log</sub>
     </td>
     <td align="center">
-      <a href="docs/images/source-repos.webp"><img src="docs/images/source-repos.webp" alt="Source repositories"></a><br>
+      <a href="docs/images/source-repos.webp"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/source-repos-dark.webp"><img src="docs/images/source-repos.webp" alt="Source repositories"></picture></a><br>
       <sub>Source repositories — browse and install Aidoku sources</sub>
     </td>
   </tr>
