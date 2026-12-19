@@ -7,8 +7,38 @@
 
 Self-hosted manga server: Aidoku WASM and OPDS sources, REST API, shipped as a single binary or a Docker image.
 
-![Library](docs/images/library.png)
-![Source repositories](docs/images/source-repos.png)
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <a href="docs/images/library.webp"><img src="docs/images/library.webp" alt="Library"></a><br>
+      <sub>Library — categories, filters and unread badges</sub>
+    </td>
+    <td align="center" width="50%">
+      <a href="docs/images/manga-detail.webp"><img src="docs/images/manga-detail.webp" alt="Manga detail"></a><br>
+      <sub>Manga detail — metadata, trackers and chapters</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center">
+      <a href="docs/images/reader.webp"><img src="docs/images/reader.webp" alt="Reader"></a><br>
+      <sub>Reader — paged double-page spreads (RTL)</sub>
+    </td>
+    <td align="center">
+      <a href="docs/images/source-home.webp"><img src="docs/images/source-home.webp" alt="Source home"></a><br>
+      <sub>Source home — continue reading and latest additions</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center">
+      <a href="docs/images/history.webp"><img src="docs/images/history.webp" alt="History"></a><br>
+      <sub>History — per-title reading log</sub>
+    </td>
+    <td align="center">
+      <a href="docs/images/source-repos.webp"><img src="docs/images/source-repos.webp" alt="Source repositories"></a><br>
+      <sub>Source repositories — browse and install Aidoku sources</sub>
+    </td>
+  </tr>
+</table>
 
 ## Features
 
