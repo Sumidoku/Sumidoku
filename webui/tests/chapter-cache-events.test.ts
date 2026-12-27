@@ -56,6 +56,7 @@ test('authenticated stream leases share one connection and stop it after the las
 	const instances = installMockEventSource(t);
 	const vite = await makeVite();
 	try {
+		t.mock.timers.enable({ apis: ['setTimeout'] });
 		const { acquireSseConnection } = await vite.ssrLoadModule('/src/api/sse.ts');
 		const disabled = acquireSseConnection(false);
 		assert.equal(instances.length, 0);
@@ -65,6 +66,7 @@ test('authenticated stream leases share one connection and stop it after the las
 		app();
 		assert.equal(instances[0].closed, false);
 		reader();
+		t.mock.timers.tick(1000);
 		assert.equal(instances[0].closed, true);
 		disabled();
 	} finally {
@@ -80,6 +82,7 @@ test('finished downloads, snapshots and reconnects refetch active page/cache que
 	let release: (() => void) | undefined;
 	let unsubscribe: (() => void) | undefined;
 	try {
+		t.mock.timers.enable({ apis: ['setTimeout'] });
 		const { subscribeChapterCacheEvents, qk } = await vite.ssrLoadModule('/src/api/hooks.ts');
 		const { acquireSseConnection } = await vite.ssrLoadModule('/src/api/sse.ts');
 		const queries = new Map();
@@ -135,6 +138,7 @@ test('finished downloads, snapshots and reconnects refetch active page/cache que
 		unsubscribe = undefined;
 		release();
 		release = undefined;
+		t.mock.timers.tick(1000);
 		assert.equal(source.closed, true);
 	} finally {
 		unsubscribe?.();
