@@ -3218,6 +3218,18 @@
         ],
         "operationId": "listDownloads",
         "summary": "List the current user's download queue and finished artifacts",
+        "parameters": [
+          {
+            "name": "mangaId",
+            "in": "query",
+            "required": false,
+            "description": "Only return the current user's downloads of this manga.",
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Downloads",

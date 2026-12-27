@@ -130,9 +130,9 @@ no alias is derived from migration text.
   allows, and releasing the last lease closes the stream after a one-second
   grace period so moving between them does not reconnect. Logout (a lease that
   disallows events) and unauthorized responses still close it at once. The
-  manga detail page also seeds
-  active downloads with `GET /downloads` and merges pending events into that
-  response; only a live snapshot replaces the seed. Browser API requests use the
+  manga detail page also seeds active downloads with `GET /downloads?mangaId=`
+  and merges pending events into that response; only a live snapshot replaces
+  the seed. Browser API requests use the
   login cookie, CLI clients may use bearer authentication, and URL access
   tokens are not accepted. The former download and update WebSocket endpoints
   are removed.

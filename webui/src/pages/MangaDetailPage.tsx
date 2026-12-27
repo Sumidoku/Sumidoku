@@ -245,7 +245,7 @@ export default function MangaDetailPage() {
 			handlers.onSnapshot((msg as EventSnapshot).downloads);
 		});
 		// Only a real snapshot replaces the REST seed; ordinary events merge into it instead of suppressing it.
-		void api<Download[]>('/downloads')
+		void api<Download[]>(`/downloads?mangaId=${mangaId}`)
 			.then((downloads) => {
 				if (active && !receivedSnapshot) {
 					handlers.onSnapshot(mergeDownloadResponse([], downloads, pendingEvents));

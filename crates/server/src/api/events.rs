@@ -45,7 +45,7 @@ impl Stream for SseStream {
 async fn snapshot(state: &Arc<AppState>, user_id: i64) -> Result<Value, crate::error::ApiError> {
 	let manager = state.downloads();
 	let scheduler = state.updater();
-	let downloads = crate::api::download::download_entries(state, &manager, user_id).await?;
+	let downloads = crate::api::download::download_entries(state, &manager, user_id, None).await?;
 	Ok(json!({
 		"type": "snapshot",
 		"running": manager.is_running(),

@@ -2,7 +2,7 @@ use crate::download::DownloadManager;
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 use axum::Extension;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Json, Response};
 use serde::Deserialize;
@@ -67,7 +67,12 @@ struct DownloadRow {
 	volume_number: Option<f64>,
 }
 
-pub(crate) async fn download_entries(state: &AppState, manager: &DownloadManager, user_id: i64) -> ApiResult<Vec<Value>> {
+pub(crate) async fn download_entries(
+	state: &AppState,
+	manager: &DownloadManager,
+	user_id: i64,
+	manga_id: Option<i64>,
+) -> ApiResult<Vec<Value>> {
 	let rows: Vec<DownloadRow> = sqlx::query_as(
 		"SELECT d.chapter_id, d.status, d.format, d.path, d.error, d.retries,
 		 d.created_at, d.updated_at, m.id AS manga_id, m.title AS manga_title, c.title AS chapter_title,
@@ -75,12 +80,14 @@ pub(crate) async fn download_entries(state: &AppState, manager: &DownloadManager
 		 FROM download d
 		 JOIN chapter c ON c.id = d.chapter_id
 		 JOIN manga m ON m.id = c.manga_id
-		 WHERE d.user_id = ? AND d.dismissed_at IS NULL
+		 WHERE d.user_id = ? AND d.dismissed_at IS NULL AND (? IS NULL OR m.id = ?)
 		 ORDER BY CASE d.status
 		 WHEN 'queued' THEN 0 WHEN 'downloading' THEN 1 WHEN 'paused' THEN 2
 		 WHEN 'error' THEN 3 ELSE 4 END, d.created_at ASC, d.chapter_id ASC",
 	)
 	.bind(user_id)
+	.bind(manga_id)
+	.bind(manga_id)
 	.fetch_all(&state.pool)
 	.await?;
 	let mut entries = Vec::with_capacity(rows.len());
@@ -115,12 +122,19 @@ pub(crate) async fn download_entries(state: &AppState, manager: &DownloadManager
 	Ok(entries)
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadsQuery {
+	pub manga_id: Option<i64>,
+}
+
 pub async fn list_downloads(
 	State(state): State<Arc<AppState>>,
 	Extension(user): Extension<crate::auth::AuthUser>,
+	Query(query): Query<DownloadsQuery>,
 ) -> ApiResult<Json<Value>> {
 	let manager = state.downloads();
-	Ok(Json(json!(download_entries(&state, &manager, user.id).await?)))
+	Ok(Json(json!(download_entries(&state, &manager, user.id, query.manga_id).await?)))
 }
 
 pub async fn start_downloads(State(state): State<Arc<AppState>>) -> ApiResult<Json<Value>> {
@@ -332,7 +346,7 @@ mod tests {
 				.expect("dismissed row");
 		assert_eq!(hidden, 1);
 		assert!(
-			download_entries(&state, &state.downloads(), 1)
+			download_entries(&state, &state.downloads(), 1, None)
 				.await
 				.expect("entries")
 				.is_empty()
