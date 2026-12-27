@@ -131,6 +131,8 @@ pub async fn create_pool(database_url: &str) -> Result<SqlitePool, Error> {
 	let options = SqliteConnectOptions::from_str(database_url)?
 		.create_if_missing(true)
 		.journal_mode(SqliteJournalMode::Wal)
+		// sqlx defaults to 5 s, which a slow disk or an external writer can exceed
+		.busy_timeout(std::time::Duration::from_secs(30))
 		.foreign_keys(true);
 	let pool = SqlitePoolOptions::new().connect_with(options).await?;
 	let migrator = sqlx::migrate!("./migrations");

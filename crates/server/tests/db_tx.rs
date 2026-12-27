@@ -64,3 +64,13 @@ async fn immediate_write_tx_survives_the_same_interleaving() {
 	tx.commit().await.expect("commit");
 	waiter.await.expect("concurrent writer settles");
 }
+
+#[tokio::test]
+async fn pool_waits_30_seconds_for_a_locked_database() {
+	let (_tmp, pool) = migrated_pool().await;
+	let millis: i64 = sqlx::query_scalar("PRAGMA busy_timeout")
+		.fetch_one(&pool)
+		.await
+		.expect("busy_timeout");
+	assert_eq!(millis, 30_000);
+}
