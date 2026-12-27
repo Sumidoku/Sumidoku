@@ -208,7 +208,7 @@ function triParams(sel: TriStateSelection | undefined): [string?, string?] {
 	return [inc.length > 0 ? inc.join(',') : undefined, exc.length > 0 ? exc.join(',') : undefined];
 }
 
-export function useLibrary(browse: LibraryBrowse = {}) {
+export function useLibrary(browse: LibraryBrowse = {}, enabled = true) {
 	const { search, sort, filters, sourceId, ratings, sources, categories, authors, tags, groupId } = browse;
 	const [filterInc, filterExc] = triParams(filters);
 	const [ratingInc, ratingExc] = triParams(ratings);
@@ -239,7 +239,8 @@ export function useLibrary(browse: LibraryBrowse = {}) {
 			return api<LibraryPage>(`/library?${qs}`);
 		},
 		initialPageParam: 1,
-		getNextPageParam: nextPage
+		getNextPageParam: nextPage,
+		enabled
 	});
 }
 
