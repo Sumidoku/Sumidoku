@@ -125,9 +125,12 @@ no alias is derived from migration text.
   the hub through one ordered channel. A lagged client connection ends so
   native `EventSource` reconnects; a lagged forwarding subscription instead
   asks each connection for a fresh snapshot. Heartbeat comments are sent every
-  15 seconds. The browser keeps one SSE connection open across route changes;
-  `AppLayout` starts it only when the auth state allows and stops it on logout,
-  password change and unauthorized responses. The manga detail page also seeds
+  15 seconds. The browser keeps one SSE connection open across route changes:
+  `AppLayout` and the full-screen reader each hold a lease while the auth state
+  allows, and releasing the last lease closes the stream after a one-second
+  grace period so moving between them does not reconnect. Logout (a lease that
+  disallows events) and unauthorized responses still close it at once. The
+  manga detail page also seeds
   active downloads with `GET /downloads` and merges pending events into that
   response; only a live snapshot replaces the seed. Browser API requests use the
   login cookie, CLI clients may use bearer authentication, and URL access
