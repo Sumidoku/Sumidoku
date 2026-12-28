@@ -2179,7 +2179,10 @@ appends each page's `cacheRevision` to visible image and preload URLs, and
 revalidates the page list on chapter entry so a cache clear cannot leave the
 reader pointing at stale image bytes. The downloads page clears finished and
 failed entries from its list by refetching the server snapshot; the downloaded
-product and offline reading remain available. Manga chapter actions can
+product and offline reading remain available. It groups the list on the client:
+running first, then failed, queued with paused, and finished, with buttons that
+show one group; rows are drawn 50 at a time, while Select all covers the whole
+shown group. Manga chapter actions can
 explicitly remove only chapters whose download is finished, individually or
 from the batch action menu, and confirm that their server files will be
 removed. The reader uses positive known page dimensions (populated during
