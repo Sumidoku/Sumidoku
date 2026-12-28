@@ -39,3 +39,11 @@ test('unknown settings group falls back to general', async () => {
 	assert.match(markup, /data-settings-group="general"[^>]*aria-current="page"/);
 	assert.doesNotMatch(markup, /data-settings-panel="general" hidden=""/);
 });
+
+test('only the opened settings section renders its content', async () => {
+	const markup = await renderSettings('downloads');
+	assert.match(markup, /data-settings-panel="downloads">downloads</);
+	for (const group of ['general', 'reader', 'library', 'trackers', 'backups', 'system']) {
+		assert.match(markup, new RegExp(`data-settings-panel="${group}" hidden=""></div>`));
+	}
+});

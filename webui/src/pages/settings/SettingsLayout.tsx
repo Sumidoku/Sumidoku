@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 
 export const SETTINGS_GROUPS = [
@@ -22,6 +22,9 @@ interface SettingsLayoutProps {
 export function SettingsLayout({ current, onSelect, panels }: SettingsLayoutProps) {
 	const { t } = useTranslation();
 	const active = SETTINGS_GROUPS.some(([key]) => key === current) ? current : 'general';
+	// Opened sections stay mounted, so unsaved input survives switching between them
+	const [opened, setOpened] = useState<ReadonlySet<string>>(() => new Set([active]));
+	if (!opened.has(active)) setOpened(new Set(opened).add(active));
 	return (
 		<div className="settings-layout">
 			<nav className="settings-nav" aria-label={t('settings.groupNav')}>
@@ -41,7 +44,7 @@ export function SettingsLayout({ current, onSelect, panels }: SettingsLayoutProp
 			<div className="settings-panel">
 				{SETTINGS_GROUPS.map(([key]) => (
 					<div key={key} data-settings-panel={key} hidden={active !== key}>
-						{panels[key]}
+						{opened.has(key) ? panels[key] : null}
 					</div>
 				))}
 			</div>
