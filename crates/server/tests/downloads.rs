@@ -1209,3 +1209,60 @@ async fn delete_manga_expansion_beyond_sql_variable_limit() {
 	assert_eq!(status, StatusCode::OK);
 	assert_eq!(body["deleted"], 0);
 }
+
+#[tokio::test]
+async fn download_list_can_be_limited_to_one_manga() {
+	let t = downloads_app(|_| {}).await;
+	let pool = connect_db(&t.db_path).await;
+	let source_id: i64 = sqlx::query_scalar("SELECT id FROM source WHERE key = 'local.local'")
+		.fetch_one(&pool)
+		.await
+		.expect("local source");
+	let mut manga_ids = Vec::new();
+	for key in ["a", "b", "empty"] {
+		let id: i64 = sqlx::query_scalar("INSERT INTO manga (source_id, key, title) VALUES (?, ?, ?) RETURNING id")
+			.bind(source_id)
+			.bind(key)
+			.bind(key)
+			.fetch_one(&pool)
+			.await
+			.expect("manga");
+		manga_ids.push(id);
+	}
+	for (manga_id, key, status) in [
+		(manga_ids[0], "a1", "queued"),
+		(manga_ids[0], "a2", "finished"),
+		(manga_ids[1], "b1", "queued"),
+	] {
+		let chapter_id: i64 = sqlx::query_scalar("INSERT INTO chapter (manga_id, key, title) VALUES (?, ?, ?) RETURNING id")
+			.bind(manga_id)
+			.bind(key)
+			.bind(key)
+			.fetch_one(&pool)
+			.await
+			.expect("chapter");
+		sqlx::query("INSERT INTO download (chapter_id, user_id, status, format, created_at, updated_at) VALUES (?, 1, ?, 'cbz', 1, 1)")
+			.bind(chapter_id)
+			.bind(status)
+			.execute(&pool)
+			.await
+			.expect("download");
+	}
+
+	for (path, expected) in [
+		("/api/v1/downloads".to_string(), vec!["a1", "b1", "a2"]),
+		(format!("/api/v1/downloads?mangaId={}", manga_ids[0]), vec!["a1", "a2"]),
+		(format!("/api/v1/downloads?mangaId={}", manga_ids[1]), vec!["b1"]),
+		(format!("/api/v1/downloads?mangaId={}", manga_ids[2]), vec![]),
+	] {
+		let (status, body) = request(&t.app, "GET", &path, None).await;
+		assert_eq!(status, StatusCode::OK);
+		let titles: Vec<&str> = body
+			.as_array()
+			.expect("downloads")
+			.iter()
+			.map(|row| row["chapterTitle"].as_str().expect("chapter title"))
+			.collect();
+		assert_eq!(titles, expected, "{path}");
+	}
+}
