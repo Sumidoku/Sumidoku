@@ -1344,27 +1344,6 @@ pub async fn page_image_blob(state: &Arc<AppState>, chapter_id: i64, name: &str)
 		.map_err(|_| ApiError::not_found("page blob not found"))
 }
 
-/// Startup sweep: blob directories whose chapter row is gone are removed whole (after chapter reconciliation deletes rows, this is the only place left that can reclaim them)
-pub async fn sweep_page_blobs(pool: &SqlitePool, dir: &Path) {
-	let mut read_dir = match tokio::fs::read_dir(dir).await {
-		Ok(read_dir) => read_dir,
-		Err(_) => return,
-	};
-	while let Ok(Some(entry)) = read_dir.next_entry().await {
-		let Some(id) = entry.file_name().to_str().and_then(|n| n.parse::<i64>().ok()) else {
-			continue;
-		};
-		let exists: Option<(i64,)> = sqlx::query_as("SELECT 1 FROM chapter WHERE id = ? LIMIT 1")
-			.bind(id)
-			.fetch_optional(pool)
-			.await
-			.unwrap_or(None);
-		if exists.is_none() {
-			let _ = tokio::fs::remove_dir_all(entry.path()).await;
-		}
-	}
-}
-
 /// Bounded response-body read: a header-declared length over the cap fails fast; compressed/unannounced lengths are
 /// stopped by streaming accumulation (the repo::fetch_capped pattern). max = 0 means unlimited
 pub(crate) async fn read_body(response: reqwest::Response, max: u64) -> ApiResult<(Vec<u8>, Option<String>)> {

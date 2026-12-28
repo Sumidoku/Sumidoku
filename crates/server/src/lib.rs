@@ -52,13 +52,7 @@ pub async fn build_app(config: Config) -> Result<Router, Error> {
 	let state = state::AppState::new(pool, config, defaults_tx, cookie_tx);
 	std::fs::create_dir_all(state.config.page_blobs_dir())?;
 	std::fs::create_dir_all(state.config.config_dir.join("opds-cbz"))?;
-	cache::reconcile_all(
-		&state.pool,
-		&state.config.page_blobs_dir(),
-		&state.config.config_dir.join("opds-cbz"),
-	)
-	.await
-	.map_err(|error| Error::Local(error.message().to_string()))?;
+	spawn_startup_cache_reconcile(state.clone());
 	{
 		let cache_state = state.clone();
 		tokio::spawn(async move {
@@ -101,7 +95,6 @@ pub async fn build_app(config: Config) -> Result<Router, Error> {
 	tokio::spawn(internal::local::scan::run_scheduler(state.clone()));
 	let backups = backup::BackupScheduler::new(state.pool.clone(), state.config.clone());
 	downloads.recover().await;
-	source::sweep_page_blobs(&state.pool, &state.config.page_blobs_dir()).await;
 	tokio::spawn(downloads.run());
 	tokio::spawn(updater.run());
 	tokio::spawn(backups.run());
@@ -149,6 +142,16 @@ pub async fn build_app(config: Config) -> Result<Router, Error> {
 		})
 		.on_response(DefaultOnResponse::new().level(tracing::Level::INFO));
 	Ok(webui_fallback(app, &state.config.webui_dir).layer(trace))
+}
+
+/// Startup cache reconciliation runs after the listener is up: on a slow disk a full pass used
+/// to keep the port closed for tens of minutes. A failure is logged instead of aborting startup.
+fn spawn_startup_cache_reconcile(state: std::sync::Arc<state::AppState>) {
+	tokio::spawn(async move {
+		if let Err(error) = cache::reconcile_all(&state).await {
+			tracing::warn!("startup chapter cache reconciliation failed: {}", error.message());
+		}
+	});
 }
 
 fn webui_fallback(app: Router, webui_dir: &std::path::Path) -> Router {
@@ -207,5 +210,22 @@ async fn webui_embedded_fallback(req: Request) -> Response {
 	match webui_assets::get("index.html") {
 		Some((mime, body)) => webui_assets::embedded_response("index.html", mime, body),
 		None => ApiError::not_found("route not found").into_response(),
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	/// `main` binds the TCP listener only after `build_app` returns, so cache reconciliation
+	/// must be spawned rather than awaited here (#672).
+	#[test]
+	fn build_app_does_not_await_cache_reconciliation() {
+		let source = include_str!("lib.rs").replace("\r\n", "\n");
+		let start = source.find("pub async fn build_app(").expect("build_app");
+		let body = &source[start..];
+		let end = body[1..].find("\nfn ").map(|offset| offset + 1).expect("end of build_app");
+		let body = &body[..end];
+		assert!(body.contains("spawn_startup_cache_reconcile("), "build_app must spawn startup reconciliation");
+		assert!(!body.contains("reconcile_all("), "build_app must not await reconcile_all inline");
+		assert!(!body.contains("sweep_page_blobs("), "orphan blobs are swept by reconcile_all");
 	}
 }
