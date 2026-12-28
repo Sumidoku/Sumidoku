@@ -463,6 +463,120 @@ pub async fn reconcile_all(state: &std::sync::Arc<crate::state::AppState>) -> Ap
 	reconcile_candidates(state, &blobs, &opds, on_disk).await
 }
 
+/// Recounts without the orphan sweep: its exclusive lease would queue behind a running download and
+/// hold back every page read meanwhile.
+async fn recount(state: &std::sync::Arc<crate::state::AppState>) -> ApiResult<()> {
+	let blobs = state.config.page_blobs_dir();
+	let opds = state.config.opds_cbz_dir();
+	let entries = scan_roots(&blobs, &opds).await?;
+	let disk_ids = entries.iter().filter_map(RootEntry::chapter_id).collect();
+	let on_disk = existing_chapter_ids(&state.pool, &disk_ids).await?;
+	reconcile_candidates(state, &blobs, &opds, on_disk).await
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ReconcileState {
+	#[default]
+	Idle,
+	Running,
+	Completed,
+	Failed,
+	Cancelled,
+}
+
+#[derive(Debug, Default, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReconcileStatus {
+	pub status: ReconcileState,
+	pub total: usize,
+	pub processed: usize,
+	pub started_at: Option<i64>,
+	pub finished_at: Option<i64>,
+	pub error: Option<String>,
+	pub cancel_requested: bool,
+}
+
+/// Progress of the one reconciliation that may run at a time; kept in memory only.
+#[derive(Debug, Default)]
+pub struct ReconcileJob(std::sync::Mutex<ReconcileStatus>);
+
+impl ReconcileJob {
+	fn lock(&self) -> std::sync::MutexGuard<'_, ReconcileStatus> {
+		self.0.lock().expect("reconcile status lock")
+	}
+
+	pub fn status(&self) -> ReconcileStatus {
+		self.lock().clone()
+	}
+
+	pub fn cancel(&self) -> ReconcileStatus {
+		let mut status = self.lock();
+		if status.status == ReconcileState::Running {
+			status.cancel_requested = true;
+		}
+		status.clone()
+	}
+
+	fn try_start(&self) -> bool {
+		let mut status = self.lock();
+		if status.status == ReconcileState::Running {
+			return false;
+		}
+		*status = ReconcileStatus {
+			status: ReconcileState::Running,
+			started_at: Some(unix_now()),
+			..ReconcileStatus::default()
+		};
+		true
+	}
+
+	fn finish(&self, error: Option<String>) {
+		let mut status = self.lock();
+		status.status = match &error {
+			Some(_) => ReconcileState::Failed,
+			None if status.cancel_requested && status.processed < status.total => ReconcileState::Cancelled,
+			None => ReconcileState::Completed,
+		};
+		status.error = error;
+		status.finished_at = Some(unix_now());
+	}
+}
+
+/// Startup pass, including the orphan sweep.
+pub fn spawn_startup_reconcile(state: &std::sync::Arc<crate::state::AppState>) {
+	let task_state = state.clone();
+	spawn_reconcile(state, async move { reconcile_all(&task_state).await });
+}
+
+/// Manual recount; does nothing while a pass is running.
+pub fn spawn_recount(state: &std::sync::Arc<crate::state::AppState>) {
+	let task_state = state.clone();
+	spawn_reconcile(state, async move { recount(&task_state).await });
+}
+
+fn spawn_reconcile(
+	state: &std::sync::Arc<crate::state::AppState>,
+	pass: impl Future<Output = ApiResult<()>> + Send + 'static,
+) {
+	if !state.reconcile.try_start() {
+		return;
+	}
+	let state = state.clone();
+	tokio::spawn(async move {
+		// A separate task turns a panic into a failed status instead of one that runs forever.
+		let error = match tokio::spawn(pass).await {
+			Ok(Ok(())) => None,
+			Ok(Err(error)) => Some(error.message().to_string()),
+			Err(error) => Some(error.to_string()),
+		};
+		if let Some(error) = &error {
+			tracing::warn!("chapter cache reconciliation failed: {error}");
+		}
+		state.reconcile.finish(error);
+	});
+}
+
 struct RootEntry {
 	root: std::path::PathBuf,
 	name: String,
@@ -510,6 +624,14 @@ fn list_root_entries(blobs: &Path, opds: &Path) -> std::io::Result<Vec<RootEntry
 		}
 	}
 	Ok(entries)
+}
+
+async fn scan_roots(blobs: &Path, opds: &Path) -> ApiResult<Vec<RootEntry>> {
+	let (blobs, opds) = (blobs.to_path_buf(), opds.to_path_buf());
+	tokio::task::spawn_blocking(move || list_root_entries(&blobs, &opds))
+		.await
+		.map_err(|error| crate::error::ApiError::internal(format!("chapter cache scan failed: {error}")))?
+		.map_err(|error| crate::error::ApiError::internal(format!("chapter cache scan failed: {error}")))
 }
 
 fn apply_orphan_sweep(entries: &[RootEntry], known: &std::collections::HashSet<i64>) -> std::io::Result<()> {
@@ -577,11 +699,7 @@ async fn sweep_orphans(
 	opds: &Path,
 ) -> ApiResult<std::collections::HashSet<i64>> {
 	let _lease = state.chapter_cache_gate.write().await;
-	let (blobs_root, opds_root) = (blobs.to_path_buf(), opds.to_path_buf());
-	let entries = tokio::task::spawn_blocking(move || list_root_entries(&blobs_root, &opds_root))
-		.await
-		.map_err(|error| crate::error::ApiError::internal(format!("chapter cache scan failed: {error}")))?
-		.map_err(|error| crate::error::ApiError::internal(format!("chapter cache scan failed: {error}")))?;
+	let entries = scan_roots(blobs, opds).await?;
 	let disk_ids: std::collections::HashSet<i64> = entries.iter().filter_map(RootEntry::chapter_id).collect();
 	let known = existing_chapter_ids(&state.pool, &disk_ids).await?;
 	let live = disk_ids.intersection(&known).copied().collect();
@@ -646,7 +764,11 @@ async fn reconcile_candidates(
 	candidates.extend(with_pages);
 	let mut ids: Vec<i64> = candidates.into_iter().collect();
 	ids.sort_unstable();
+	state.reconcile.lock().total = ids.len();
 	for chunk in ids.chunks(RECONCILE_BATCH) {
+		if state.reconcile.lock().cancel_requested {
+			break;
+		}
 		reconcile_chunk(state, blobs, opds, chunk, &stored).await?;
 	}
 	Ok(())
@@ -666,6 +788,7 @@ async fn reconcile_chunk(
 	// write_original delta cannot land between our measurement and our upsert.
 	let mut pending: Vec<(i64, ChapterCacheBreakdown, tokio::sync::OwnedMutexGuard<()>)> = Vec::new();
 	for &chapter_id in chunk {
+		state.reconcile.lock().processed += 1;
 		let chapter_lock = state.chapter_cache_lock(chapter_id).await;
 		// A refresh or eviction holding the write lease publishes its own accounting.
 		let Ok(_chapter) = chapter_lock.try_read() else {
@@ -1610,6 +1733,34 @@ mod tests {
 			.await
 			.expect("total writes");
 		assert_eq!(total_writes, 2, "a matching cache must not be rewritten on restart");
+	}
+
+	#[tokio::test]
+	async fn recount_does_not_wait_for_a_running_download() {
+		let tmp = tempfile::tempdir().expect("tempdir");
+		let state = app_state(&tmp).await;
+		cached_chapter(&state, "warm", 10, unix_now()).await;
+		let _download = state.chapter_cache_gate.read().await;
+		tokio::time::timeout(std::time::Duration::from_secs(5), recount(&state))
+			.await
+			.expect("a recount must not need the exclusive lease")
+			.expect("recount");
+		assert_eq!((state.reconcile.status().processed, state.reconcile.status().total), (1, 1));
+	}
+
+	#[tokio::test]
+	async fn cancelled_recount_stops_before_the_next_batch() {
+		let tmp = tempfile::tempdir().expect("tempdir");
+		let state = app_state(&tmp).await;
+		cached_chapter(&state, "warm", 10, unix_now()).await;
+		assert!(state.reconcile.try_start());
+		assert!(!state.reconcile.try_start(), "one pass at a time");
+		state.reconcile.cancel();
+		recount(&state).await.expect("recount");
+		state.reconcile.finish(None);
+		let status = state.reconcile.status();
+		assert_eq!(status.status, ReconcileState::Cancelled);
+		assert_eq!((status.processed, status.total), (0, 1));
 	}
 
 	#[tokio::test]

@@ -5386,6 +5386,87 @@
         }
       }
     },
+    "/api/v1/cache/chapters/reconcile": {
+      "get": {
+        "tags": [
+          "cache"
+        ],
+        "operationId": "chapterCacheReconcileStatus",
+        "summary": "Get the state of the chapter cache reconciliation",
+        "responses": {
+          "200": {
+            "description": "Current reconciliation status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReconcileStatus"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "cache"
+        ],
+        "operationId": "startChapterCacheReconcile",
+        "summary": "Recount chapter cache sizes in the background",
+        "description": "Returns the current status without starting a second run while one is active. Failures are reported in the status.",
+        "responses": {
+          "200": {
+            "description": "Current reconciliation status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReconcileStatus"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/cache/chapters/reconcile/cancel": {
+      "post": {
+        "tags": [
+          "cache"
+        ],
+        "operationId": "cancelChapterCacheReconcile",
+        "summary": "Stop the running reconciliation",
+        "description": "Takes effect between batches; committed batches stay. Does nothing when no run is active.",
+        "responses": {
+          "200": {
+            "description": "Current reconciliation status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReconcileStatus"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
     "/api/v1/cache/covers": {
       "get": {
         "tags": [
@@ -11889,6 +11970,55 @@
             "items": {
               "type": "string"
             }
+          }
+        }
+      },
+      "ReconcileStatus": {
+        "type": "object",
+        "required": [
+          "status",
+          "total",
+          "processed",
+          "startedAt",
+          "finishedAt",
+          "error",
+          "cancelRequested"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "idle",
+              "running",
+              "completed",
+              "failed",
+              "cancelled"
+            ]
+          },
+          "total": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "processed": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "startedAt": {
+            "type": "integer",
+            "nullable": true,
+            "format": "int64"
+          },
+          "finishedAt": {
+            "type": "integer",
+            "nullable": true,
+            "format": "int64"
+          },
+          "error": {
+            "type": "string",
+            "nullable": true
+          },
+          "cancelRequested": {
+            "type": "boolean"
           }
         }
       },

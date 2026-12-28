@@ -922,3 +922,43 @@ async fn startup_cache_reconciliation_runs_after_build_app_returns() {
 		tokio::time::sleep(Duration::from_millis(50)).await;
 	}
 }
+
+#[tokio::test]
+async fn manual_recount_reports_its_result_and_its_failure() {
+	const PATH: &str = "/api/v1/cache/chapters/reconcile";
+	async fn finished(app: &axum::Router) -> serde_json::Value {
+		let deadline = Instant::now() + Duration::from_secs(10);
+		loop {
+			let (status, body) = request(app, "GET", PATH, None).await;
+			assert_eq!(status, StatusCode::OK);
+			if body["status"] != "running" {
+				return body;
+			}
+			assert!(Instant::now() < deadline, "reconciliation did not finish: {body}");
+			tokio::time::sleep(Duration::from_millis(20)).await;
+		}
+	}
+	let t = test_app().await;
+	register_example_manga(&t.app).await;
+	assert_eq!(finished(&t.app).await["status"], "completed", "the startup pass is reported too");
+	let pool = connect_db(&t.db_path).await;
+	sqlx::query(
+		"INSERT INTO chapter_cache_state (chapter_id, bytes, page_bytes, accessed_at) SELECT min(id), 999999, 999999, 1 FROM chapter",
+	)
+	.execute(&pool)
+	.await
+	.expect("stale state");
+
+	let (status, _) = request(&t.app, "POST", PATH, None).await;
+	assert_eq!(status, StatusCode::OK);
+	let done = finished(&t.app).await;
+	assert_eq!((&done["status"], &done["processed"], &done["total"]), (&"completed".into(), &1.into(), &1.into()));
+	let (_, stats) = request(&t.app, "GET", "/api/v1/cache/chapters", None).await;
+	assert_eq!(stats["usedBytes"], 0);
+
+	sqlx::query("DROP TABLE chapter_cache_state").execute(&pool).await.expect("break the cache table");
+	request(&t.app, "POST", PATH, None).await;
+	let failed = finished(&t.app).await;
+	assert_eq!(failed["status"], "failed");
+	assert!(failed["error"].as_str().is_some_and(|error| !error.is_empty()), "{failed}");
+}

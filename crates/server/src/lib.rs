@@ -52,7 +52,8 @@ pub async fn build_app(config: Config) -> Result<Router, Error> {
 	let state = state::AppState::new(pool, config, defaults_tx, cookie_tx);
 	std::fs::create_dir_all(state.config.page_blobs_dir())?;
 	std::fs::create_dir_all(state.config.config_dir.join("opds-cbz"))?;
-	spawn_startup_cache_reconcile(state.clone());
+	// Spawned, not awaited: on a slow disk a full pass kept the port closed for tens of minutes (#672).
+	cache::spawn_startup_reconcile(&state);
 	{
 		let cache_state = state.clone();
 		tokio::spawn(async move {
@@ -144,16 +145,6 @@ pub async fn build_app(config: Config) -> Result<Router, Error> {
 	Ok(webui_fallback(app, &state.config.webui_dir).layer(trace))
 }
 
-/// Startup cache reconciliation runs after the listener is up: on a slow disk a full pass used
-/// to keep the port closed for tens of minutes. A failure is logged instead of aborting startup.
-fn spawn_startup_cache_reconcile(state: std::sync::Arc<state::AppState>) {
-	tokio::spawn(async move {
-		if let Err(error) = cache::reconcile_all(&state).await {
-			tracing::warn!("startup chapter cache reconciliation failed: {}", error.message());
-		}
-	});
-}
-
 fn webui_fallback(app: Router, webui_dir: &std::path::Path) -> Router {
 	if webui_dir.is_dir() {
 		return webui_disk_fallback(app, webui_dir);
@@ -224,7 +215,7 @@ mod tests {
 		let body = &source[start..];
 		let end = body[1..].find("\nfn ").map(|offset| offset + 1).expect("end of build_app");
 		let body = &body[..end];
-		assert!(body.contains("spawn_startup_cache_reconcile("), "build_app must spawn startup reconciliation");
+		assert!(body.contains("spawn_startup_reconcile("), "build_app must spawn startup reconciliation");
 		assert!(!body.contains("reconcile_all("), "build_app must not await reconcile_all inline");
 		assert!(!body.contains("sweep_page_blobs("), "orphan blobs are swept by reconcile_all");
 	}
