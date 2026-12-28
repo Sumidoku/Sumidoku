@@ -11,6 +11,30 @@
 	box-shadow: 0 0 6px color-mix(in srgb, var(--success) 70%, transparent);
 }
 
+.downloads-groups {
+	display: flex;
+	max-width: 100%;
+	min-width: 0;
+	margin: 12px 0;
+	overflow-x: auto;
+	scrollbar-width: none;
+}
+
+.downloads-groups::-webkit-scrollbar {
+	display: none;
+}
+
+.downloads-groups .seg {
+	flex: none;
+	max-width: none;
+}
+
+.downloads-groups__empty {
+	margin: 0;
+	font-size: 13.5px;
+	color: var(--text-dim);
+}
+
 .downloads-list {
 	display: flex;
 	flex-direction: column;

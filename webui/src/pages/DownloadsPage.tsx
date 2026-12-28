@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Check, Download as DownloadIcon, Pause, Play, RotateCw, Trash2 } from 'lucide-react';
-import { api, chapterFileUrl } from '../api/client';
+import { Download as DownloadIcon, Pause, Play, RotateCw, Trash2 } from 'lucide-react';
+import { api } from '../api/client';
 import {
 	useDeleteDownload,
 	useDownloadsClear,
@@ -9,34 +9,40 @@ import {
 	useDownloadsStop,
 	useEnqueueDownloads
 } from '../api/hooks';
-import type { Download, DownloadStatus } from '../api/types';
+import type { Download } from '../api/types';
 import type { DownloadChapterEvent, EventSnapshot } from '../api/protocol';
-import { chapterLabel } from '../lib/format';
-import { applyDownloadEvent, applyRetrySuccess, formatDownloadProgress, mergeDownloadResponse } from '../lib/downloadEvents';
+import { applyDownloadEvent, applyRetrySuccess, mergeDownloadResponse } from '../lib/downloadEvents';
+import {
+	downloadGroupButtons,
+	downloadGroupCounts,
+	downloadPortion,
+	groupDownloads,
+	resolveDownloadGroup
+} from '../lib/downloadGroups';
+import type { DownloadGroup } from '../lib/downloadGroups';
 import {
 	BatchActionBar,
 	Button,
-	Chip,
 	EmptyState,
-	IconButton,
+	InfiniteList,
 	PageHeader,
-	ProgressBar,
+	SegmentedControl,
 	Skeleton,
 	pushToast
 } from '../components';
-import type { ChipColor } from '../components';
 import { sse } from '../api/sse';
+import { DownloadRow } from './DownloadRow';
 import './downloads.css';
 
-const ORDER: DownloadStatus[] = ['queued', 'downloading', 'paused', 'error', 'finished'];
-
-const STATUS_META: Record<DownloadStatus, { labelKey: string; color: ChipColor }> = {
-	queued: { labelKey: 'downloads.statusQueued', color: 'default' },
-	downloading: { labelKey: 'downloads.statusDownloading', color: 'accent' },
-	paused: { labelKey: 'downloads.statusPaused', color: 'warning' },
-	finished: { labelKey: 'downloads.statusFinished', color: 'success' },
-	error: { labelKey: 'downloads.statusError', color: 'danger' }
+const GROUP_LABEL_KEYS: Record<DownloadGroup, string> = {
+	all: 'downloads.groupAll',
+	active: 'downloads.groupActive',
+	errors: 'downloads.groupErrors',
+	queue: 'downloads.groupQueue',
+	finished: 'downloads.groupFinished'
 };
+
+const PORTION_STEP = 50;
 
 export default function DownloadsPage() {
 	const { t } = useTranslation();
@@ -48,6 +54,10 @@ export default function DownloadsPage() {
 	const [selecting, setSelecting] = useState(false);
 	const [selected, setSelected] = useState<Set<number>>(new Set());
 	const [batchBusy, setBatchBusy] = useState(false);
+	const [view, setView] = useState<{ group: DownloadGroup; limit: number }>({
+		group: 'all',
+		limit: PORTION_STEP
+	});
 
 	const start = useDownloadsStart();
 	const stop = useDownloadsStop();
@@ -57,11 +67,18 @@ export default function DownloadsPage() {
 
 	// Event callbacks outside the effect can't close over the latest list, so sync via a ref; all writes go through applyItems
 	const itemsRef = useRef<Download[]>([]);
-	function applyItems(next: Download[] | ((cur: Download[]) => Download[])) {
+	const applyItems = useCallback((next: Download[] | ((cur: Download[]) => Download[])) => {
 		const value = typeof next === 'function' ? next(itemsRef.current) : next;
 		itemsRef.current = value;
 		setItems(value);
-	}
+	}, []);
+
+	const tRef = useRef(t);
+	tRef.current = t;
+	const enqueueRef = useRef(enqueue);
+	enqueueRef.current = enqueue;
+	const delRef = useRef(del);
+	delRef.current = del;
 
 	// Events carry only chapterId, so unseen rows need their metadata; coalesced fetches replay the latest event instead of overwriting it
 	const refetchingRef = useRef(false);
@@ -145,23 +162,28 @@ export default function DownloadsPage() {
 		// applyItems/refreshMissing only touch refs and setState, so the first-render closure is fine; subscribe once
 	}, []);
 
-	const sorted = useMemo(
-		() =>
-			[...items].sort(
-				(a, b) => ORDER.indexOf(a.status) - ORDER.indexOf(b.status) || b.updatedAt - a.updatedAt
-			),
-		[items]
-	);
+	const grouped = useMemo(() => groupDownloads(items), [items]);
+	const counts = useMemo(() => downloadGroupCounts(items), [items]);
+	const shownGroup = resolveDownloadGroup(view.group, counts);
+	const shown = grouped[shownGroup];
+	const portion = downloadPortion(shown, view.limit);
+
+	useEffect(() => {
+		if (view.group === 'errors' && counts.errors === 0) {
+			setView({ group: 'all', limit: PORTION_STEP });
+			setSelected(new Set());
+		}
+	}, [view.group, counts.errors]);
 
 	// Clearing hides terminal entries from this list while retaining downloaded files for offline reading.
 	const hasClearable = items.some((it) => it.status === 'finished' || it.status === 'error');
 
 	// Selection is derived against the live list, so rows removed by events never linger in the count
 	const selectedItems = useMemo(
-		() => sorted.filter((it) => selected.has(it.chapterId)),
-		[sorted, selected]
+		() => shown.filter((it) => selected.has(it.chapterId)),
+		[shown, selected]
 	);
-	const allSelected = sorted.length > 0 && sorted.every((it) => selected.has(it.chapterId));
+	const allSelected = shown.length > 0 && shown.every((it) => selected.has(it.chapterId));
 	const selectedErrors = useMemo(
 		() => selectedItems.filter((it) => it.status === 'error'),
 		[selectedItems]
@@ -188,17 +210,44 @@ export default function DownloadsPage() {
 		}
 	}
 
-	function toggleSelected(chapterId: number) {
+	const toggleSelected = useCallback((chapterId: number) => {
 		setSelected((prev) => {
 			const next = new Set(prev);
 			if (next.has(chapterId)) next.delete(chapterId);
 			else next.add(chapterId);
 			return next;
 		});
-	}
+	}, []);
+
+	const retryRow = useCallback((chapterId: number) => {
+		enqueueRef.current.mutate([chapterId], {
+			onSuccess: () => applyItems((cur) => applyRetrySuccess(cur, [chapterId]))
+		});
+	}, [applyItems]);
+
+	const deleteRow = useCallback((chapterId: number) => {
+		delRef.current.mutate(chapterId, {
+			onSuccess: () => {
+				applyItems((cur) => cur.filter((x) => x.chapterId !== chapterId));
+				pushToast(tRef.current('downloads.deleted'), 'info');
+			}
+		});
+	}, [applyItems]);
 
 	function toggleAll() {
-		setSelected(allSelected ? new Set() : new Set(sorted.map((it) => it.chapterId)));
+		setSelected(allSelected ? new Set() : new Set(shown.map((it) => it.chapterId)));
+	}
+
+	function changeGroup(next: DownloadGroup) {
+		if (next === view.group) return;
+		setView({ group: next, limit: PORTION_STEP });
+		setSelected(new Set());
+		// At the bottom the new list's end stays in view, and the observer never fires again.
+		window.scrollTo(0, 0);
+	}
+
+	function loadMore() {
+		setView((cur) => ({ ...cur, limit: cur.limit + PORTION_STEP }));
 	}
 
 	function exitSelect() {
@@ -241,8 +290,8 @@ export default function DownloadsPage() {
 
 	// Clearing or deleting the last task while selecting would leave a dead selection bar
 	useEffect(() => {
-		if (selecting && sorted.length === 0) exitSelect();
-	}, [selecting, sorted.length]);
+		if (selecting && shown.length === 0) exitSelect();
+	}, [selecting, shown.length]);
 
 	return (
 		<div className="page container">
@@ -278,7 +327,7 @@ export default function DownloadsPage() {
 							<Button disabled={busy || !hasClearable} onClick={() => void clearFinished()}>
 								{t('downloads.clearFinished')}
 							</Button>
-							<Button disabled={sorted.length === 0} onClick={() => setSelecting(true)}>
+							<Button disabled={shown.length === 0} onClick={() => setSelecting(true)}>
 								{t('downloads.select')}
 							</Button>
 						</>
@@ -287,127 +336,56 @@ export default function DownloadsPage() {
 			/>
 			<p className="faint downloads-clear-hint">{t('downloads.clearFinishedHint')}</p>
 
+			<div className="downloads-groups">
+				<SegmentedControl
+					aria-label={t('downloads.groupAria')}
+					options={downloadGroupButtons(counts).map((key) => ({
+						value: key,
+						label: `${t(GROUP_LABEL_KEYS[key])} ${counts[key]}`
+					}))}
+					value={shownGroup}
+					onChange={changeGroup}
+				/>
+			</div>
+
 			{loading ? (
 				<div className="downloads-list">
 					{Array.from({ length: 4 }, (_, i) => (
 						<Skeleton key={i} height={72} />
 					))}
 				</div>
-			) : sorted.length === 0 ? (
+			) : grouped.all.length === 0 ? (
 				<EmptyState
 					icon={DownloadIcon}
 					title={t('downloads.emptyTitle')}
 					hint={t('downloads.emptyHint')}
 				/>
+			) : shown.length === 0 ? (
+				<p className="faint downloads-groups__empty">{t('downloads.groupEmpty')}</p>
 			) : (
-				<div className={selecting ? 'downloads-list downloads-list--selecting' : 'downloads-list'}>
-					{sorted.map((it) => {
-						const meta = STATUS_META[it.status];
-						const chapterName = chapterLabel({
-							volume_number: it.volumeNumber,
-							chapter_number: it.chapterNumber,
-							title: it.chapterTitle
-						});
-						const total = it.total ?? 0;
-						const downloaded = it.downloaded ?? 0;
-						const isSelected = selected.has(it.chapterId);
-						return (
-							<div
+				<InfiniteList
+					key={shownGroup}
+					hasNextPage={portion.more}
+					isFetching={false}
+					endText=""
+					onLoadMore={loadMore}
+				>
+					<div className={selecting ? 'downloads-list downloads-list--selecting' : 'downloads-list'}>
+						{portion.rows.map((it) => (
+							<DownloadRow
 								key={it.chapterId}
-								className={[
-									'downloads-item card',
-									selecting ? 'downloads-item--selecting' : '',
-									selecting && isSelected ? 'downloads-item--selected' : ''
-								]
-									.filter(Boolean)
-									.join(' ')}
-								role={selecting ? 'button' : undefined}
-								tabIndex={selecting ? 0 : undefined}
-								aria-pressed={selecting ? isSelected : undefined}
-								onClick={selecting ? () => toggleSelected(it.chapterId) : undefined}
-								onKeyDown={
-									selecting
-										? (e) => {
-												if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
-													e.preventDefault();
-													toggleSelected(it.chapterId);
-												}
-											}
-										: undefined
-								}
-							>
-								{selecting && (
-									<span className="downloads-item__check">
-										{isSelected && <Check size={12} strokeWidth={3} />}
-									</span>
-								)}
-								<div className="downloads-item__main">
-									<div className="downloads-item__row">
-										<span className="downloads-item__manga">{it.mangaTitle}</span>
-										<Chip color={meta.color}>{t(meta.labelKey)}</Chip>
-									</div>
-									<div className="muted downloads-item__chapter">{chapterName}</div>
-									{it.status === 'downloading' && (
-										<div className="downloads-item__progress">
-											<ProgressBar value={total > 0 ? downloaded / total : null} />
-											<span className="faint downloads-item__pv">
-												{formatDownloadProgress({ downloaded, total })}
-											</span>
-										</div>
-									)}
-									{it.status === 'error' && (
-										<div className="downloads-item__error">
-											{it.error || t('downloads.downloadFailed')}
-											{it.retries > 0 && t('downloads.retried', { count: it.retries })}
-										</div>
-									)}
-								</div>
-								{!selecting && (
-									<div className="downloads-item__acts">
-										{it.status === 'error' && (
-											<IconButton
-												label={t('downloads.retry')}
-												disabled={enqueue.isPending}
-												onClick={() =>
-													enqueue.mutate([it.chapterId], {
-														onSuccess: () => applyItems((cur) => applyRetrySuccess(cur, [it.chapterId]))
-													})
-												}
-											>
-												<RotateCw size={16} />
-											</IconButton>
-										)}
-										{it.status === 'finished' && (
-											<a
-												className="downloads-item__cbz"
-												href={chapterFileUrl(it.chapterId)}
-												download
-												title={t('downloads.downloadCbz')}
-											>
-												<DownloadIcon size={14} /> CBZ
-											</a>
-										)}
-										<IconButton
-											label={t('downloads.deleteTask')}
-											variant="danger"
-											disabled={del.isPending}
-											onClick={() =>
-												del.mutate(it.chapterId, {
-													onSuccess: () => {
-														applyItems((cur) => cur.filter((x) => x.chapterId !== it.chapterId));
-														pushToast(t('downloads.deleted'), 'info');
-													}
-												})
-											}
-										>
-											<Trash2 size={16} />
-										</IconButton>
-									</div>
-								)}
-							</div>
-						);
-					})}
-				</div>
+								item={it}
+								selecting={selecting}
+								selected={selected.has(it.chapterId)}
+								retryPending={enqueue.isPending}
+								deletePending={del.isPending}
+								onToggleSelected={toggleSelected}
+								onRetry={retryRow}
+								onDelete={deleteRow}
+							/>
+						))}
+					</div>
+				</InfiniteList>
 			)}
 			{selecting && (
 				<BatchActionBar count={t('downloads.selectedShort', { count: selectedItems.length })}>
