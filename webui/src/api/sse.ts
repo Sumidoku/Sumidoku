@@ -1,8 +1,11 @@
 export type SseHandler = (data: unknown) => void;
 export type SseStatusHandler = (online: boolean) => void;
 
+export const SSE_CLOSE_DELAY_MS = 1000;
+
 export class SseClient {
 	private source: EventSource | null = null;
+	private closeTimer: ReturnType<typeof setTimeout> | null = null;
 	private handlers = new Map<string, Set<SseHandler>>();
 	private attached = new Set<string>();
 	private statusHandlers = new Set<SseStatusHandler>();
@@ -35,11 +38,28 @@ export class SseClient {
 	}
 
 	start() {
+		this.cancelClose();
 		this.connect();
 	}
 
 	stop() {
+		this.cancelClose();
 		this.disconnect();
+	}
+
+	scheduleStop(delay = SSE_CLOSE_DELAY_MS) {
+		this.cancelClose();
+		if (!this.source) return;
+		this.closeTimer = setTimeout(() => {
+			this.closeTimer = null;
+			this.disconnect();
+		}, delay);
+	}
+
+	private cancelClose() {
+		if (this.closeTimer === null) return;
+		clearTimeout(this.closeTimer);
+		this.closeTimer = null;
 	}
 
 	private connect() {
@@ -95,7 +115,8 @@ const connectionLeases = new Map<object, boolean>();
 
 function syncConnection() {
 	if ([...connectionLeases.values()].some(Boolean)) sse.start();
-	else sse.stop();
+	else if (connectionLeases.size > 0) sse.stop();
+	else sse.scheduleStop();
 }
 
 export function acquireSseConnection(allowed: boolean): () => void {
