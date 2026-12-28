@@ -874,3 +874,51 @@ async fn source_scoped_clear_only_evicts_that_source() {
 	assert_eq!(bytes, upstream.first);
 	assert_eq!(upstream.first_hits.load(Ordering::SeqCst), 2, "scoped clear must force one refetch");
 }
+
+#[tokio::test]
+async fn startup_cache_reconciliation_runs_after_build_app_returns() {
+	let t = test_app().await;
+	let pool = connect_db(&t.db_path).await;
+	let source_id: i64 = sqlx::query_scalar(
+		"INSERT INTO source (key, name, wasm_path) VALUES ('stale.source', 'Stale', '') RETURNING id",
+	)
+	.fetch_one(&pool)
+	.await
+	.expect("source");
+	let manga_id: i64 =
+		sqlx::query_scalar("INSERT INTO manga (source_id, key, title) VALUES (?, 'stale', 'Stale') RETURNING id")
+			.bind(source_id)
+			.fetch_one(&pool)
+			.await
+			.expect("manga");
+	let chapter_id: i64 =
+		sqlx::query_scalar("INSERT INTO chapter (manga_id, key, title) VALUES (?, 'stale-1', 'Stale 1') RETURNING id")
+			.bind(manga_id)
+			.fetch_one(&pool)
+			.await
+			.expect("chapter");
+	sqlx::query(
+		"INSERT INTO chapter_cache_state (chapter_id, bytes, page_bytes, accessed_at) VALUES (?, 999999, 999999, 1)",
+	)
+	.bind(chapter_id)
+	.execute(&pool)
+	.await
+	.expect("stale state");
+	pool.close().await;
+
+	let tmp = t.tmp;
+	drop(t.app);
+	let app = build_app(base_config(&tmp)).await.expect("restart app");
+	let (status, _) = request(&app, "GET", "/health", None).await;
+	assert_eq!(status, StatusCode::OK);
+	let deadline = Instant::now() + Duration::from_secs(10);
+	loop {
+		let (status, stats) = request(&app, "GET", "/api/v1/cache/chapters", None).await;
+		assert_eq!(status, StatusCode::OK);
+		if stats["usedBytes"].as_i64() == Some(0) {
+			break;
+		}
+		assert!(Instant::now() < deadline, "background reconcile did not clear stale bytes: {stats}");
+		tokio::time::sleep(Duration::from_millis(50)).await;
+	}
+}

@@ -1328,10 +1328,21 @@ no alias is derived from migration text.
   OPDS working archives retain their existing read lifecycle and can be reused
   between requests. Zero also remains a collection target: active leases and the
   five-minute recent-use grace still protect working data, so usage need not drop
-  to zero immediately. Cache stats `enabled` means the budget is positive. Startup
-  reconciles existing rows and files and removes orphan cache files; a
-  60-second sweep evicts least-recently-used chapters above the soft limit,
-  allowing a five-minute grace period. Page reads and whole-download packaging
+  to zero immediately. Cache stats `enabled` means the budget is positive.
+  Startup cache reconciliation (`cache::reconcile_all`) runs in a background
+  task spawned by `build_app`, so the listener is never held behind it; a
+  failure is logged instead of aborting startup. Under the global cache write
+  lease it sweeps top-level orphan, `.previous` and `.staging` entries in
+  `page-blobs/` and `opds-cbz/`, checking chapter existence inside the lease
+  for only the ids found on disk. It then visits only chapters that can hold
+  cached bytes (an existing `chapter_cache_state` row, `page` rows, or files on
+  disk), skipping any chapter currently held for refresh or eviction, taking
+  each chapter's accounting lock across measurement (which also clears crash
+  leftovers in `originals/*.staging`), writing nothing when the stored
+  breakdown already matches, and committing the changed rows in batches of 128.
+  Until that pass finishes, `GET /api/v1/cache/chapters` and the 60-second
+  sweep see the pre-restart accounting. That sweep evicts least-recently-used
+  chapters above the soft limit, allowing a five-minute grace period. Page reads and whole-download packaging
   hold a global read lease and per-chapter read lease; refresh takes that
   chapter's write lease, and manual clear takes the global write lease before
   removing page rows and derived assets. Clearing preserves page count and
@@ -1396,7 +1407,7 @@ no alias is derived from migration text.
   and stores them under `config_dir/page-blobs/<chapter_id>/<idx>.png`; the
   page row keeps just the file name. The reader (`api/page.rs`) and
   downloads (`download/mod.rs:page_bytes`) read the blob; chapter dirs whose chapter row is gone
-  are swept at startup (`source/mod.rs:sweep_page_blobs`).
+  are swept by the startup cache reconciliation (`cache::reconcile_all`).
 - Downloaded chapters read from the product (`download/mod.rs:pages_from_product`,
   `read_product_page`): a finished download artifact is the preferred reader page source.
   `GET /chapter/{id}/pages` derives the page list from the product (text entries inlined as
@@ -1436,7 +1447,7 @@ no alias is derived from migration text.
   legacy `width` query parameter is ignored. Missing metadata takes the
   normal original path. Recency writes on image and page-list read paths
   are best effort and log failures without failing the response. A chapter
-  reload (`materialize_image_pages`' wipe) or the startup blob sweep
+  reload (`materialize_image_pages`' wipe) or the startup cache reconciliation
   invalidates cached originals for free. Downloads and finished products
   stay byte-identical to the unmodified pipeline. Local covers still
   downsample to a 600px longest edge on cache miss via

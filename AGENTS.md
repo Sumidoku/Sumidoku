@@ -81,8 +81,9 @@ attribution.
 ## Session ritual
 
 Record a lesson the moment work teaches one — don't save it for later.
-Each entry in [LESSONS.md](LESSONS.md) goes in as its own commit: the
-rule, why, and the evidence. A scheduled daily review is the backstop: it
-catches anything the day should have recorded but didn't, counts
+Each entry in [LESSONS.md](LESSONS.md) goes in as its own commit on the
+branch that taught it, not as a separate PR: the rule, why, and the
+evidence. A scheduled daily review is the backstop: it catches anything
+the day should have recorded but didn't (in a PR of its own), counts
 recurrences, and moves a lesson seen three times into
 [docs/code-standards.md](docs/code-standards.md).

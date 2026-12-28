@@ -11,7 +11,7 @@ pub const MIN_MAX_BYTES: i64 = 0;
 
 /// Byte split of one chapter's (or an aggregate's) cache usage. The total `bytes`
 /// column always equals the sum of these components.
-#[derive(Debug, Default, Clone, Copy, Serialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChapterCacheBreakdown {
 	pub page_bytes: i64,
@@ -448,130 +448,288 @@ pub async fn stats(
 	})
 }
 
+/// Changed rows committed per write transaction during startup reconciliation.
+const RECONCILE_BATCH: usize = 128;
+
 /// Startup reconciliation charges historical page rows, blob trees and OPDS archives, then
-/// removes cache files whose chapter row no longer exists without following symlinks.
-pub async fn reconcile_all(pool: &SqlitePool, blobs: &Path, opds: &Path) -> ApiResult<()> {
-	let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM chapter")
-		.fetch_all(pool)
-		.await?;
-	let known = ids.into_iter().collect::<std::collections::HashSet<i64>>();
-	let blobs = blobs.to_path_buf();
-	let opds = opds.to_path_buf();
-	let orphan_blobs = blobs.clone();
-	let orphan_opds = opds.clone();
-	let orphan_known = known.clone();
-	tokio::task::spawn_blocking(move || remove_orphans(&orphan_blobs, &orphan_opds, &orphan_known))
-		.await
-		.map_err(|error| {
-			crate::error::ApiError::internal(format!(
-				"chapter cache reconciliation failed: {error}"
-			))
-		})?
-		.map_err(|error| {
-			crate::error::ApiError::internal(format!(
-				"chapter cache reconciliation failed: {error}"
-			))
-		})?;
-	let staging_root = blobs.clone();
-	tokio::task::spawn_blocking(move || remove_nested_staging(&staging_root))
-		.await
-		.map_err(|error| crate::error::ApiError::internal(format!("chapter cache staging cleanup failed: {error}")))?
-		.map_err(|error| crate::error::ApiError::internal(format!("chapter cache staging cleanup failed: {error}")))?;
-	for id in &known {
-		reconcile_chapter(pool, &blobs, &opds, *id).await?;
-	}
-	Ok(())
+/// removes cache files whose chapter row no longer exists without following symlinks. It runs
+/// in the background after the listener is up, so it only visits chapters that can hold cached
+/// bytes, skips rows that already match, batches the rest, and coordinates with live traffic
+/// through the cache leases instead of taking a snapshot before startup.
+pub async fn reconcile_all(state: &std::sync::Arc<crate::state::AppState>) -> ApiResult<()> {
+	let blobs = state.config.page_blobs_dir();
+	let opds = state.config.opds_cbz_dir();
+	let on_disk = sweep_orphans(state, &blobs, &opds).await?;
+	reconcile_candidates(state, &blobs, &opds, on_disk).await
 }
 
-fn remove_orphans(
-	blobs: &Path,
-	opds: &Path,
-	known: &std::collections::HashSet<i64>,
-) -> std::io::Result<()> {
+struct RootEntry {
+	root: std::path::PathBuf,
+	name: String,
+	is_dir: bool,
+	is_symlink: bool,
+}
+
+impl RootEntry {
+	fn path(&self) -> std::path::PathBuf {
+		self.root.join(&self.name)
+	}
+
+	/// Chapter id named by `<id>`, `<id>.previous` or `<id>.staging`.
+	fn chapter_id(&self) -> Option<i64> {
+		let stem = self
+			.name
+			.strip_suffix(".previous")
+			.or_else(|| self.name.strip_suffix(".staging"))
+			.unwrap_or(&self.name);
+		stem.parse::<i64>().ok()
+	}
+}
+
+fn list_root_entries(blobs: &Path, opds: &Path) -> std::io::Result<Vec<RootEntry>> {
+	let mut entries = Vec::new();
 	for root in [blobs, opds] {
-		let root_meta = match std::fs::symlink_metadata(root) {
+		match std::fs::symlink_metadata(root) {
 			Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => continue,
-			Ok(meta) => meta,
+			Ok(_) => {}
 			Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
 			Err(error) => return Err(error),
-		};
-		let _ = root_meta;
-		let entries = std::fs::read_dir(root)?.collect::<Result<Vec<_>, _>>()?;
-		for item in &entries {
-			let Some(name) = item.file_name().to_str().map(str::to_string) else {
-				continue;
-			};
-			if let Some(id) = name
-				.strip_suffix(".previous")
-				.and_then(|s| s.parse::<i64>().ok())
-			{
-				let previous = item.path();
-				let canonical = root.join(id.to_string());
-				let kind = item.file_type()?;
-				if kind.is_symlink() || !known.contains(&id) {
-					remove_path_sync(&previous)?;
-				} else if !canonical.exists() {
-					std::fs::rename(previous, canonical)?;
-				} else {
-					remove_path_sync(&previous)?;
-				}
-			}
 		}
-		for item in entries {
-			let kind = item.file_type()?;
-			if kind.is_symlink() {
-				continue;
-			}
-			if item.file_name().to_string_lossy().ends_with(".previous") {
-				continue;
-			}
-			if item.file_name().to_string_lossy().ends_with(".staging") {
-				remove_path_sync(&item.path())?;
-				continue;
-			}
-			let Some(id) = item
-				.file_name()
-				.to_str()
-				.and_then(|name| name.parse::<i64>().ok())
-			else {
-				if kind.is_dir() {
-					std::fs::remove_dir_all(item.path())?;
-				} else {
-					std::fs::remove_file(item.path())?;
-				}
+		for item in std::fs::read_dir(root)? {
+			let item = item?;
+			let Ok(name) = item.file_name().into_string() else {
 				continue;
 			};
-			if !known.contains(&id) {
-				if kind.is_dir() {
-					std::fs::remove_dir_all(item.path())?;
-				} else {
-					std::fs::remove_file(item.path())?;
-				}
+			let kind = item.file_type()?;
+			entries.push(RootEntry {
+				root: root.to_path_buf(),
+				name,
+				is_dir: kind.is_dir(),
+				is_symlink: kind.is_symlink(),
+			});
+		}
+	}
+	Ok(entries)
+}
+
+fn apply_orphan_sweep(entries: &[RootEntry], known: &std::collections::HashSet<i64>) -> std::io::Result<()> {
+	for item in entries {
+		let Some(id) = item.name.strip_suffix(".previous").and_then(|s| s.parse::<i64>().ok()) else {
+			continue;
+		};
+		let previous = item.path();
+		let canonical = item.root.join(id.to_string());
+		if item.is_symlink || !known.contains(&id) {
+			remove_path_sync(&previous)?;
+		} else if !canonical.exists() {
+			std::fs::rename(previous, canonical)?;
+		} else {
+			remove_path_sync(&previous)?;
+		}
+	}
+	for item in entries {
+		if item.is_symlink || item.name.ends_with(".previous") {
+			continue;
+		}
+		if item.name.ends_with(".staging") {
+			remove_path_sync(&item.path())?;
+			continue;
+		}
+		let orphan = match item.name.parse::<i64>() {
+			Ok(id) => !known.contains(&id),
+			Err(_) => true,
+		};
+		if orphan {
+			if item.is_dir {
+				std::fs::remove_dir_all(item.path())?;
+			} else {
+				std::fs::remove_file(item.path())?;
 			}
 		}
 	}
 	Ok(())
 }
 
-fn remove_nested_staging(path: &Path) -> std::io::Result<()> {
-	let meta = match std::fs::symlink_metadata(path) {
-		Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => return Ok(()),
-		Ok(meta) => meta,
-		Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-		Err(error) => return Err(error),
+async fn existing_chapter_ids(
+	pool: &SqlitePool,
+	ids: &std::collections::HashSet<i64>,
+) -> ApiResult<std::collections::HashSet<i64>> {
+	if ids.is_empty() {
+		return Ok(std::collections::HashSet::new());
+	}
+	let list: Vec<i64> = ids.iter().copied().collect();
+	let json = serde_json::to_string(&list)
+		.map_err(|error| crate::error::ApiError::internal(format!("encode chapter ids: {error}")))?;
+	let known: Vec<i64> = sqlx::query_scalar("SELECT id FROM chapter WHERE id IN (SELECT value FROM json_each(?))")
+		.bind(json)
+		.fetch_all(pool)
+		.await?;
+	Ok(known.into_iter().collect())
+}
+
+/// Top-level orphan, `.previous` and `.staging` cleanup under the global write lease, so no page
+/// read, refresh or download is writing into either root while entries are removed. Chapter
+/// existence is queried inside the lease for only the ids found on disk, so a chapter created
+/// after startup is never mistaken for an orphan. Returns the live chapter ids with disk entries.
+async fn sweep_orphans(
+	state: &std::sync::Arc<crate::state::AppState>,
+	blobs: &Path,
+	opds: &Path,
+) -> ApiResult<std::collections::HashSet<i64>> {
+	let _lease = state.chapter_cache_gate.write().await;
+	let (blobs_root, opds_root) = (blobs.to_path_buf(), opds.to_path_buf());
+	let entries = tokio::task::spawn_blocking(move || list_root_entries(&blobs_root, &opds_root))
+		.await
+		.map_err(|error| crate::error::ApiError::internal(format!("chapter cache scan failed: {error}")))?
+		.map_err(|error| crate::error::ApiError::internal(format!("chapter cache scan failed: {error}")))?;
+	let disk_ids: std::collections::HashSet<i64> = entries.iter().filter_map(RootEntry::chapter_id).collect();
+	let known = existing_chapter_ids(&state.pool, &disk_ids).await?;
+	let live = disk_ids.intersection(&known).copied().collect();
+	tokio::task::spawn_blocking(move || apply_orphan_sweep(&entries, &known))
+		.await
+		.map_err(|error| crate::error::ApiError::internal(format!("chapter cache reconciliation failed: {error}")))?
+		.map_err(|error| crate::error::ApiError::internal(format!("chapter cache reconciliation failed: {error}")))?;
+	Ok(live)
+}
+
+/// `write_original` stages into `blobs/<id>/originals/.<index>.staging` under the chapter's
+/// accounting lock; the caller holds that lock, so any staging directory left here is a crash leftover.
+fn remove_original_staging(blobs: &Path, chapter_id: i64) {
+	let originals = blobs.join(chapter_id.to_string()).join("originals");
+	let Ok(entries) = std::fs::read_dir(&originals) else {
+		return;
 	};
-	let _ = meta;
-	for entry in std::fs::read_dir(path)? {
-		let entry = entry?;
-		let kind = entry.file_type()?;
-		if kind.is_symlink() { continue; }
-		let child = entry.path();
-		if kind.is_dir() && entry.file_name().to_string_lossy().ends_with(".staging") {
-			std::fs::remove_dir_all(child)?;
-		} else if kind.is_dir() {
-			remove_nested_staging(&child)?;
+	for entry in entries.flatten() {
+		if !entry.file_name().to_string_lossy().ends_with(".staging") {
+			continue;
+		}
+		if entry.file_type().is_ok_and(|kind| kind.is_dir() && !kind.is_symlink()) {
+			let _ = std::fs::remove_dir_all(entry.path());
 		}
 	}
+}
+
+type StoredBreakdownRow = (i64, i64, i64, i64, i64, i64);
+
+/// Visits only chapters that can hold cached bytes: an existing accounting row, page rows, or
+/// files on disk. Chapters with none of these need no row and no write.
+async fn reconcile_candidates(
+	state: &std::sync::Arc<crate::state::AppState>,
+	blobs: &Path,
+	opds: &Path,
+	mut candidates: std::collections::HashSet<i64>,
+) -> ApiResult<()> {
+	let recorded: Vec<StoredBreakdownRow> = sqlx::query_as(
+		"SELECT chapter_id, bytes, page_bytes, original_bytes, blob_bytes, opds_bytes FROM chapter_cache_state",
+	)
+	.fetch_all(&state.pool)
+	.await?;
+	let mut stored = std::collections::HashMap::with_capacity(recorded.len());
+	for (id, bytes, page_bytes, original_bytes, blob_bytes, opds_bytes) in recorded {
+		candidates.insert(id);
+		stored.insert(
+			id,
+			(
+				bytes,
+				ChapterCacheBreakdown {
+					page_bytes,
+					original_bytes,
+					blob_bytes,
+					opds_bytes,
+				},
+			),
+		);
+	}
+	let with_pages: Vec<i64> = sqlx::query_scalar("SELECT DISTINCT chapter_id FROM page")
+		.fetch_all(&state.pool)
+		.await?;
+	candidates.extend(with_pages);
+	let mut ids: Vec<i64> = candidates.into_iter().collect();
+	ids.sort_unstable();
+	for chunk in ids.chunks(RECONCILE_BATCH) {
+		reconcile_chunk(state, blobs, opds, chunk, &stored).await?;
+	}
+	Ok(())
+}
+
+async fn reconcile_chunk(
+	state: &std::sync::Arc<crate::state::AppState>,
+	blobs: &Path,
+	opds: &Path,
+	chunk: &[i64],
+	stored: &std::collections::HashMap<i64, (i64, ChapterCacheBreakdown)>,
+) -> ApiResult<()> {
+	// Shared lease per chunk: excludes a manual clear across measurement and commit, while
+	// letting a waiting clear in between chunks.
+	let _lease = state.chapter_cache_gate.read().await;
+	// Each changed chapter keeps its accounting lock until the batch commits, so a concurrent
+	// write_original delta cannot land between our measurement and our upsert.
+	let mut pending: Vec<(i64, ChapterCacheBreakdown, tokio::sync::OwnedMutexGuard<()>)> = Vec::new();
+	for &chapter_id in chunk {
+		let chapter_lock = state.chapter_cache_lock(chapter_id).await;
+		// A refresh or eviction holding the write lease publishes its own accounting.
+		let Ok(_chapter) = chapter_lock.try_read() else {
+			continue;
+		};
+		let accounting = state.chapter_accounting_lock(chapter_id).await.lock_owned().await;
+		let (blobs_dir, opds_dir) = (blobs.to_path_buf(), opds.to_path_buf());
+		let disk = tokio::task::spawn_blocking(move || {
+			remove_original_staging(&blobs_dir, chapter_id);
+			chapter_disk_breakdown_blocking(&blobs_dir, &opds_dir, chapter_id)
+		})
+		.await
+		.map_err(|error| crate::error::ApiError::internal(format!("chapter cache scan failed: {error}")))?;
+		let (original_bytes, blob_bytes, opds_bytes) = match disk {
+			Ok(breakdown) => breakdown,
+			Err(error) => {
+				tracing::warn!(chapter_id, "chapter cache scan failed: {error}");
+				continue;
+			}
+		};
+		let page_bytes: i64 = sqlx::query_scalar(
+			"SELECT coalesce(sum(length(CAST(content AS BLOB))), 0) FROM page WHERE chapter_id = ?",
+		)
+		.bind(chapter_id)
+		.fetch_one(&state.pool)
+		.await?;
+		let breakdown = ChapterCacheBreakdown {
+			page_bytes,
+			original_bytes,
+			blob_bytes,
+			opds_bytes,
+		};
+		if stored
+			.get(&chapter_id)
+			.is_some_and(|(bytes, current)| *bytes == breakdown.total() && *current == breakdown)
+		{
+			continue;
+		}
+		pending.push((chapter_id, breakdown, accounting));
+	}
+	if pending.is_empty() {
+		return Ok(());
+	}
+	let mut tx = crate::db::begin_write(&state.pool).await?;
+	for (id, breakdown, _) in &pending {
+		// A chapter deleted while we measured is skipped instead of failing the batch on its FK.
+		sqlx::query(
+			"INSERT INTO chapter_cache_state(chapter_id, bytes, page_bytes, original_bytes, blob_bytes, opds_bytes, accessed_at) \
+			 SELECT ?, ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM chapter WHERE id = ?) \
+			 ON CONFLICT(chapter_id) DO UPDATE SET bytes=excluded.bytes, page_bytes=excluded.page_bytes, \
+			 original_bytes=excluded.original_bytes, blob_bytes=excluded.blob_bytes, opds_bytes=excluded.opds_bytes",
+		)
+		.bind(id)
+		.bind(breakdown.total())
+		.bind(breakdown.page_bytes)
+		.bind(breakdown.original_bytes)
+		.bind(breakdown.blob_bytes)
+		.bind(breakdown.opds_bytes)
+		.bind(unix_now())
+		.bind(id)
+		.execute(&mut *tx)
+		.await?;
+	}
+	tx.commit().await?;
 	Ok(())
 }
 
@@ -1355,7 +1513,7 @@ mod tests {
 		std::fs::write(opds.join(chapter.to_string()), b"cbz").expect("cbz");
 		std::fs::create_dir_all(blobs.join("999999")).expect("orphan");
 		std::fs::write(blobs.join("999999/0.png"), b"orphan").expect("orphan bytes");
-		reconcile_all(&state.pool, &blobs, &opds)
+		reconcile_all(&state)
 			.await
 			.expect("startup reconciliation");
 		let expected = content.len() as i64
@@ -1368,6 +1526,146 @@ mod tests {
 		assert_eq!(stats.used_bytes, expected);
 		assert_eq!(stats.chapter_count, 1);
 		assert!(!blobs.join("999999").exists());
+	}
+
+	#[tokio::test]
+	async fn startup_reconcile_skips_chapters_without_cached_data() {
+		let tmp = tempfile::tempdir().expect("tempdir");
+		let state = app_state(&tmp).await;
+		let source: i64 = sqlx::query_scalar(
+			"INSERT INTO source(key,name,wasm_path) VALUES ('uncached-source','Source','') RETURNING id",
+		)
+		.fetch_one(&state.pool)
+		.await
+		.expect("source");
+		let manga: i64 = sqlx::query_scalar(
+			"INSERT INTO manga(source_id,key) VALUES (?, 'uncached-manga') RETURNING id",
+		)
+		.bind(source)
+		.fetch_one(&state.pool)
+		.await
+		.expect("manga");
+		for key in ["c1", "c2", "c3"] {
+			sqlx::query("INSERT INTO chapter(manga_id,key) VALUES (?, ?)")
+				.bind(manga)
+				.bind(key)
+				.execute(&state.pool)
+				.await
+				.expect("chapter");
+		}
+		reconcile_all(&state).await.expect("startup reconciliation");
+		let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM chapter_cache_state")
+			.fetch_one(&state.pool)
+			.await
+			.expect("count");
+		assert_eq!(rows, 0, "chapters with no pages, files or state row need no write");
+	}
+
+	#[tokio::test]
+	async fn startup_reconcile_writes_nothing_when_accounting_already_matches() {
+		let tmp = tempfile::tempdir().expect("tempdir");
+		let state = app_state(&tmp).await;
+		let chapter = cached_chapter(&state, "warm", 10, unix_now()).await;
+		// A stale row with no files or pages left must still be zeroed.
+		let emptied = cached_chapter(&state, "emptied", 10, unix_now()).await;
+		sqlx::query("DELETE FROM page WHERE chapter_id = ?")
+			.bind(emptied)
+			.execute(&state.pool)
+			.await
+			.expect("delete pages");
+			std::fs::remove_dir_all(state.config.page_blobs_dir().join(emptied.to_string())).expect("remove blob");
+		// Test-local write counter: SQLite skips writing unchanged pages, so PRAGMA data_version
+		// cannot see a redundant same-value rewrite.
+		sqlx::raw_sql(
+			"CREATE TABLE cache_writes (chapter_id INTEGER);
+			 CREATE TRIGGER log_cache_insert AFTER INSERT ON chapter_cache_state BEGIN INSERT INTO cache_writes VALUES (NEW.chapter_id); END;
+			 CREATE TRIGGER log_cache_update AFTER UPDATE ON chapter_cache_state BEGIN INSERT INTO cache_writes VALUES (NEW.chapter_id); END;",
+		)
+		.execute(&state.pool)
+		.await
+		.expect("write counter");
+
+		reconcile_all(&state).await.expect("first reconciliation");
+		let first_writes: i64 = sqlx::query_scalar("SELECT count(*) FROM cache_writes")
+			.fetch_one(&state.pool)
+			.await
+			.expect("first writes");
+		assert_eq!(first_writes, 2, "first pass repairs both stale rows");
+		let warm_bytes: i64 = sqlx::query_scalar("SELECT bytes FROM chapter_cache_state WHERE chapter_id = ?")
+			.bind(chapter)
+			.fetch_one(&state.pool)
+			.await
+			.expect("warm bytes");
+		assert_eq!(warm_bytes, 10 + b"{\"content\":\"cached\"}".len() as i64);
+		let emptied_bytes: i64 = sqlx::query_scalar("SELECT bytes FROM chapter_cache_state WHERE chapter_id = ?")
+			.bind(emptied)
+			.fetch_one(&state.pool)
+			.await
+			.expect("emptied bytes");
+		assert_eq!(emptied_bytes, 0);
+
+		reconcile_all(&state).await.expect("second reconciliation");
+		let total_writes: i64 = sqlx::query_scalar("SELECT count(*) FROM cache_writes")
+			.fetch_one(&state.pool)
+			.await
+			.expect("total writes");
+		assert_eq!(total_writes, 2, "a matching cache must not be rewritten on restart");
+	}
+
+	#[tokio::test]
+	async fn startup_reconcile_clears_original_staging_and_restores_previous_dir() {
+		let tmp = tempfile::tempdir().expect("tempdir");
+		let state = app_state(&tmp).await;
+		let source: i64 = sqlx::query_scalar(
+			"INSERT INTO source(key,name,wasm_path) VALUES ('crash-source','Source','') RETURNING id",
+		)
+		.fetch_one(&state.pool)
+		.await
+		.expect("source");
+		let manga: i64 = sqlx::query_scalar(
+			"INSERT INTO manga(source_id,key) VALUES (?, 'crash-manga') RETURNING id",
+		)
+		.bind(source)
+		.fetch_one(&state.pool)
+		.await
+		.expect("manga");
+		let mut chapters = Vec::new();
+		for key in ["staged", "previous"] {
+			let id: i64 = sqlx::query_scalar("INSERT INTO chapter(manga_id,key) VALUES (?, ?) RETURNING id")
+				.bind(manga)
+				.bind(key)
+				.fetch_one(&state.pool)
+				.await
+				.expect("chapter");
+				chapters.push(id);
+		}
+		let blobs = state.config.page_blobs_dir();
+		let originals = blobs.join(chapters[0].to_string()).join("originals");
+		std::fs::create_dir_all(originals.join("0")).expect("original dir");
+		std::fs::write(originals.join("0/bytes"), b"kept").expect("original bytes");
+		std::fs::create_dir_all(originals.join(".0.staging")).expect("staging dir");
+		std::fs::write(originals.join(".0.staging/bytes"), b"half-written").expect("staging bytes");
+		let previous = blobs.join(format!("{}.previous", chapters[1]));
+		std::fs::create_dir_all(&previous).expect("previous dir");
+		std::fs::write(previous.join("0.png"), b"recovered").expect("previous blob");
+
+		reconcile_all(&state).await.expect("startup reconciliation");
+
+		assert!(!originals.join(".0.staging").exists(), "crash staging dir is removed");
+		assert!(!previous.exists(), "previous dir is renamed back");
+		assert_eq!(std::fs::read(blobs.join(chapters[1].to_string()).join("0.png")).expect("restored"), b"recovered");
+		let staged_bytes: i64 = sqlx::query_scalar("SELECT bytes FROM chapter_cache_state WHERE chapter_id = ?")
+			.bind(chapters[0])
+			.fetch_one(&state.pool)
+			.await
+			.expect("staged bytes");
+		assert_eq!(staged_bytes, b"kept".len() as i64, "staging bytes are not charged");
+		let restored_bytes: i64 = sqlx::query_scalar("SELECT bytes FROM chapter_cache_state WHERE chapter_id = ?")
+			.bind(chapters[1])
+			.fetch_one(&state.pool)
+			.await
+			.expect("restored bytes");
+		assert_eq!(restored_bytes, b"recovered".len() as i64);
 	}
 
 	#[tokio::test]
