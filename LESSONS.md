@@ -1,6 +1,22 @@
 <!-- reviewed-through: f4f4a3d (2026-10-30) -->
 # Lessons from merged work
 
+**`PRAGMA data_version` does not see a same-value rewrite, so it cannot
+prove a write was skipped.** SQLite skips writing pages whose contents
+did not change, so a redundant `UPDATE` or upsert that stores the same
+values leaves another connection's `data_version` untouched. To assert
+that a code path performs no writes, count row writes with a test-local
+trigger into a counter table (and always run the break-and-restore: a
+write-skipping assertion that was never seen red may be measuring the
+wrong thing).
+- Evidence: 2026-12-28, #672's startup cache reconcile: the first version
+  of `startup_reconcile_writes_nothing_when_accounting_already_matches`
+  compared `PRAGMA data_version` before and after a second pass. Removing
+  the skip-unchanged check still passed; a two-connection check confirmed
+  `UPDATE t SET v=10` left `data_version` at 2 while `SET v=11` moved it
+  to 3. Switching the test to `AFTER INSERT`/`AFTER UPDATE` triggers made
+  the break fail with `left: 4, right: 2`.
+
 **Screenshot retakes keep their seed and capture scripts in the repo, and
 capture light and dark in one pass.** #668's six README WebPs came from
 four ad-hoc scripts (cover and page generators, API seeder, headless
