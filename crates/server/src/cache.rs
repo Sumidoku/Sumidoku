@@ -535,7 +535,9 @@ impl ReconcileJob {
 		let mut status = self.lock();
 		status.status = match &error {
 			Some(_) => ReconcileState::Failed,
-			None if status.cancel_requested && status.processed < status.total => ReconcileState::Cancelled,
+			// cancel() only sets the flag while Running and shares this lock with finish(),
+			// so a request that arrived during the final batch still cancels the pass.
+			None if status.cancel_requested => ReconcileState::Cancelled,
 			None => ReconcileState::Completed,
 		};
 		status.error = error;
@@ -568,7 +570,10 @@ fn spawn_reconcile(
 		let error = match tokio::spawn(pass).await {
 			Ok(Ok(())) => None,
 			Ok(Err(error)) => Some(error.message().to_string()),
-			Err(error) => Some(error.to_string()),
+			Err(error) => {
+				tracing::warn!("chapter cache reconciliation task panicked: {error}");
+				Some("reconciliation task panicked".to_string())
+			}
 		};
 		if let Some(error) = &error {
 			tracing::warn!("chapter cache reconciliation failed: {error}");
@@ -770,6 +775,9 @@ async fn reconcile_candidates(
 			break;
 		}
 		reconcile_chunk(state, blobs, opds, chunk, &stored).await?;
+		// Count only committed batches so progress never reaches 100% before the
+		// batch's rows are durable, and a failed commit never inflates processed.
+		state.reconcile.lock().processed += chunk.len();
 	}
 	Ok(())
 }
@@ -788,7 +796,6 @@ async fn reconcile_chunk(
 	// write_original delta cannot land between our measurement and our upsert.
 	let mut pending: Vec<(i64, ChapterCacheBreakdown, tokio::sync::OwnedMutexGuard<()>)> = Vec::new();
 	for &chapter_id in chunk {
-		state.reconcile.lock().processed += 1;
 		let chapter_lock = state.chapter_cache_lock(chapter_id).await;
 		// A refresh or eviction holding the write lease publishes its own accounting.
 		let Ok(_chapter) = chapter_lock.try_read() else {
@@ -1761,6 +1768,44 @@ mod tests {
 		let status = state.reconcile.status();
 		assert_eq!(status.status, ReconcileState::Cancelled);
 		assert_eq!((status.processed, status.total), (0, 1));
+	}
+
+	#[tokio::test]
+	async fn cancel_requested_during_the_final_batch_reports_cancelled() {
+		let tmp = tempfile::tempdir().expect("tempdir");
+		let state = app_state(&tmp).await;
+		cached_chapter(&state, "warm", 10, unix_now()).await;
+		assert!(state.reconcile.try_start());
+		recount(&state).await.expect("recount");
+		assert_eq!(state.reconcile.status().processed, state.reconcile.status().total);
+		state.reconcile.cancel();
+		state.reconcile.finish(None);
+		assert_eq!(state.reconcile.status().status, ReconcileState::Cancelled);
+	}
+
+	#[tokio::test]
+	async fn spawned_recount_honours_cancel_and_rejects_a_second_pass() {
+		let tmp = tempfile::tempdir().expect("tempdir");
+		let state = app_state(&tmp).await;
+		let chapter_id = cached_chapter(&state, "warm", 10, unix_now()).await;
+		let accounting = state.chapter_accounting_lock(chapter_id).await.lock_owned().await;
+		spawn_recount(&state);
+		let first = state.reconcile.status();
+		assert_eq!(first.status, ReconcileState::Running);
+		spawn_recount(&state);
+		assert_eq!(state.reconcile.status().started_at, first.started_at, "one pass at a time");
+		state.reconcile.cancel();
+		drop(accounting);
+		let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+		loop {
+			let status = state.reconcile.status();
+			if status.status != ReconcileState::Running {
+				assert_eq!(status.status, ReconcileState::Cancelled);
+				break;
+			}
+			assert!(std::time::Instant::now() < deadline, "spawned reconciliation did not finish: {status:?}");
+			tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+		}
 	}
 
 	#[tokio::test]

@@ -1027,7 +1027,12 @@ function useReconcileAction(path: string) {
 	const qc = useQueryClient();
 	return useMutation({
 		mutationFn: () => api<ReconcileStatus>(path, { method: 'POST' }),
-		onSuccess: (status) => qc.setQueryData(qk.chapterCacheReconcile, status)
+		onSuccess: (status) => {
+			qc.setQueryData(qk.chapterCacheReconcile, status);
+			// A recount on a small library can finish before POST returns, so the
+			// running -> done transition in ChapterCacheReconcile never fires.
+			if (status.status !== 'running') void qc.invalidateQueries({ queryKey: qk.chapterCache });
+		}
 	});
 }
 

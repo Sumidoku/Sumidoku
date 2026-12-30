@@ -23,7 +23,7 @@ const STATUS_META: Record<ReconcileStatus['status'], { key: string; color: ChipC
 export function ChapterCacheReconcile() {
 	const { t } = useTranslation();
 	const qc = useQueryClient();
-	const { data } = useChapterCacheReconcile();
+	const { data, isError } = useChapterCacheReconcile();
 	const start = useStartChapterCacheReconcile();
 	const cancel = useCancelChapterCacheReconcile();
 	const running = data?.status === 'running';
@@ -34,6 +34,14 @@ export function ChapterCacheReconcile() {
 		wasRunning.current = running;
 	}, [running, qc]);
 
+	if (isError) {
+		return (
+			<div className="settings-reconcile">
+				<span className="settings-reconcile__title">{t('settings.chapterCacheReconcileTitle')}</span>
+				<p className="settings-backup__warn">{t('settings.chapterCacheReconcileLoadFailed')}</p>
+			</div>
+		);
+	}
 	if (!data) return null;
 	const meta = STATUS_META[data.status];
 	return (

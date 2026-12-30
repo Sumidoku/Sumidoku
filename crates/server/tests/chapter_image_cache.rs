@@ -962,3 +962,25 @@ async fn manual_recount_reports_its_result_and_its_failure() {
 	assert_eq!(failed["status"], "failed");
 	assert!(failed["error"].as_str().is_some_and(|error| !error.is_empty()), "{failed}");
 }
+
+#[tokio::test]
+async fn reconcile_cancel_is_a_no_op_when_no_pass_is_active() {
+	const PATH: &str = "/api/v1/cache/chapters/reconcile";
+	let t = test_app().await;
+	register_example_manga(&t.app).await;
+	let deadline = Instant::now() + Duration::from_secs(10);
+	loop {
+		let (status, body) = request(&t.app, "GET", PATH, None).await;
+		assert_eq!(status, StatusCode::OK);
+		if body["status"] != "running" {
+			assert_eq!(body["status"], "completed");
+			break;
+		}
+		assert!(Instant::now() < deadline, "startup reconciliation did not finish: {body}");
+		tokio::time::sleep(Duration::from_millis(20)).await;
+	}
+	let (status, after) = request(&t.app, "POST", "/api/v1/cache/chapters/reconcile/cancel", None).await;
+	assert_eq!(status, StatusCode::OK);
+	assert_eq!(after["status"], "completed");
+	assert_eq!(after["cancelRequested"], false);
+}

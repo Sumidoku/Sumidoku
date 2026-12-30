@@ -53,7 +53,60 @@ test('cache settings show progress, cancel and the result of the last run', asyn
 		assert.doesNotMatch(done, />Cancel</);
 
 		assert.match(render({ status: 'failed', finishedAt: 1, error: 'disk full' }), /disk full/);
+
+		const errorQc = new QueryClient({ defaultOptions: { queries: { retryOnMount: false } } });
+		errorQc.getQueryCache().build(errorQc, { queryKey: qk.chapterCacheReconcile }).setState({
+			status: 'error',
+			error: new Error('offline'),
+			errorUpdatedAt: Date.now()
+		});
+		assert.match(
+			renderToStaticMarkup(
+				createElement(QueryClientProvider, { client: errorQc }, createElement(ChapterCacheReconcile))
+			),
+			/Could not load cache reconciliation status/
+		);
 	} finally {
+		await vite.close();
+	}
+});
+
+test('a recount that finishes before POST returns still refreshes chapter cache stats', async () => {
+	const vite = await createServer({
+		root: fileURLToPath(new URL('../', import.meta.url)),
+		configFile: false,
+		logLevel: 'silent',
+		appType: 'custom',
+		server: { middlewareMode: true }
+	});
+	const originalFetch = globalThis.fetch;
+	try {
+		const { qk, useStartChapterCacheReconcile } = await vite.ssrLoadModule('/src/api/hooks.ts');
+		const startMutation = (response: object) => {
+			const qc = new QueryClient();
+			qc.setQueryData(qk.chapterCache, { usedBytes: 999999 });
+			globalThis.fetch = async () => new Response(JSON.stringify(response), {
+				status: 200,
+				headers: { 'Content-Type': 'application/json' }
+			});
+			let start: ReturnType<typeof useStartChapterCacheReconcile> | undefined;
+			const Probe = () => {
+				start = useStartChapterCacheReconcile();
+				return null;
+			};
+			renderToStaticMarkup(
+				createElement(QueryClientProvider, { client: qc }, createElement(Probe))
+			);
+			return start!.mutateAsync().then(() => qc);
+		};
+
+		const done = await startMutation({ ...idle, status: 'completed', total: 1, processed: 1, startedAt: 1, finishedAt: 2 });
+		assert.equal(done.getQueryCache().find({ queryKey: qk.chapterCache })?.state.isInvalidated, true);
+
+		const running = await startMutation({ ...idle, status: 'running', startedAt: 1 });
+		assert.equal(running.getQueryCache().find({ queryKey: qk.chapterCache })?.state.isInvalidated, false);
+	} finally {
+		globalThis.fetch = originalFetch;
 		await vite.close();
 	}
 });
