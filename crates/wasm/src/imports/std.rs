@@ -1,6 +1,6 @@
 use crate::runtime::{
 	env::Ctx,
-	store::{FFIResult, Ptr, Rid},
+	store::{FFIResult, Ptr, Rid, StoreItem},
 };
 
 enum Result {
@@ -45,12 +45,15 @@ pub fn read_buffer(ctx: &mut impl Ctx, rid: Rid, ptr: Ptr, size: u32) -> FFIResu
 	if size as usize > data.len() {
 		return Result::FailedMemoryWrite.into();
 	}
+	let whole = size as usize == data.len();
 	let data = data.iter().take(size as usize).copied().collect::<Vec<_>>();
 	if ctx.write_buffer(ptr, &data).is_err() {
-		Result::FailedMemoryWrite.into()
-	} else {
-		Result::Success.into()
+		return Result::FailedMemoryWrite.into();
 	}
+	if whole && matches!(ctx.host().store.get(rid), Some(StoreItem::ImageCopy(_))) {
+		ctx.host().store.remove(rid);
+	}
+	Result::Success.into()
 }
 
 pub fn current_date(_ctx: &mut impl Ctx) -> f64 {

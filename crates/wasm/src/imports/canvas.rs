@@ -633,7 +633,7 @@ pub fn get_image_data(ctx: &mut impl Ctx, image_rid: Rid) -> FFIResult {
 	else {
 		return Result::InvalidImagePointer.into();
 	};
-	ctx.host().store.store(StoreItem::Encoded(bytes))
+	ctx.host().store.store(StoreItem::ImageCopy(bytes))
 }
 
 pub fn get_image_width(ctx: &mut impl Ctx, image_rid: Rid) -> f32 {

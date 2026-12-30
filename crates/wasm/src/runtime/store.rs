@@ -61,6 +61,8 @@ pub enum StoreItem {
 	/// pass-through image fetch hand the bytes back as-is
 	ImageBytes(Vec<u8>),
 	ImageData(ImageData),
+	/// Copy made by get_image_data; the guest never destroys it, so read_buffer frees it
+	ImageCopy(Vec<u8>),
 	Canvas(Box<CanvasState>),
 	Font(fontdb::ID),
 	JsContext(Box<JsEngine>),
@@ -119,7 +121,7 @@ impl StoreItem {
 	}
 
 	pub fn as_encoded(&self) -> Option<&[u8]> {
-		if let StoreItem::Encoded(data) = self {
+		if let StoreItem::Encoded(data) | StoreItem::ImageCopy(data) = self {
 			Some(data)
 		} else if let StoreItem::String(s) = self {
 			Some(s.as_bytes())
@@ -149,6 +151,11 @@ impl GlobalStore {
 	pub fn store_encoded<T: Serialize>(&mut self, item: &T) -> Result<Rid, postcard::Error> {
 		let encoded = postcard::to_allocvec(item)?;
 		Ok(self.store(StoreItem::Encoded(encoded)))
+	}
+
+	#[cfg(test)]
+	pub fn len(&self) -> usize {
+		self.storage.len()
 	}
 
 	pub fn get(&self, rid: Rid) -> Option<&StoreItem> {

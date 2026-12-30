@@ -648,3 +648,37 @@ impl SourceInstance {
 	}
 }
 
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// The only image the rawimg fixture accepts, same as in tests/rawimg_host.rs
+	const PLAIN_PNG: &[u8] = &[
+		137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 2, 8, 6, 0,
+		0, 0, 114, 182, 13, 36, 0, 0, 0, 18, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192, 240, 31, 12,
+		129, 52, 24, 0, 0, 73, 200, 9, 247, 249, 171, 182, 13, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96,
+		130,
+	];
+
+	/// Every page used to leave its raw bytes in the store until the source was unloaded
+	#[test]
+	fn processed_pages_leave_nothing_in_the_store() {
+		let package = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/rawimg/main.wasm");
+		let mut instance = SourceInstance::build(&SourceConfig::new("en.rawimg", package)).expect("build source");
+		let plain = PLAIN_PNG.to_vec();
+		let cipher: Vec<u8> = plain.iter().map(|b| b ^ 0x5A).collect();
+		let before = instance.store.data().store.len();
+		for bytes in [&cipher, &plain, &cipher] {
+			let input = ProcessImageInput {
+				bytes: bytes.clone(),
+				url: "http://localhost/img".into(),
+				status: 200,
+				response_headers: Vec::new(),
+				request_headers: Vec::new(),
+			};
+			instance.process_page_image(input, None).expect("process page");
+			assert_eq!(instance.store.data().store.len(), before);
+		}
+	}
+}
