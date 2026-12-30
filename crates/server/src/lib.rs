@@ -37,8 +37,48 @@ use axum::extract::Request;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use tower::ServiceExt;
+use tower_http::compression::CompressionLayer;
+use tower_http::compression::predicate::{Predicate, SizeAbove};
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::{DefaultOnResponse, TraceLayer};
+
+const COMPRESSION_MIN_BYTES: u64 = 1024;
+
+/// An allowlist, so chapter files, backups and images keep their Content-Length and the NDJSON and
+/// SSE streams are not held back in the encoder.
+#[derive(Clone, Copy)]
+struct CompressibleContentType;
+
+impl Predicate for CompressibleContentType {
+	fn should_compress<B>(&self, response: &axum::http::Response<B>) -> bool
+	where
+		B: axum::body::HttpBody,
+	{
+		let Some(content_type) = response
+			.headers()
+			.get(axum::http::header::CONTENT_TYPE)
+			.and_then(|value| value.to_str().ok())
+		else {
+			return false;
+		};
+		let media_type = content_type
+			.split(';')
+			.next()
+			.unwrap_or_default()
+			.trim()
+			.to_ascii_lowercase();
+		matches!(
+			media_type.as_str(),
+			"application/json"
+				| "text/html"
+				| "text/css"
+				| "text/javascript"
+				| "application/javascript"
+				| "image/svg+xml"
+				| "application/manifest+json"
+		)
+	}
+}
 
 pub async fn build_app(config: Config) -> Result<Router, Error> {
 	std::fs::create_dir_all(&config.covers_dir)?;
@@ -132,6 +172,8 @@ pub async fn build_app(config: Config) -> Result<Router, Error> {
 		}
 	}
 	let app = api::router(state.clone());
+	let compression =
+		CompressionLayer::new().compress_when(CompressibleContentType.and(SizeAbove::new(COMPRESSION_MIN_BYTES)));
 	let trace = TraceLayer::new_for_http()
 		.make_span_with(|request: &Request| {
 			tracing::info_span!(
@@ -141,7 +183,7 @@ pub async fn build_app(config: Config) -> Result<Router, Error> {
 			)
 		})
 		.on_response(DefaultOnResponse::new().level(tracing::Level::INFO));
-	Ok(webui_fallback(app, &state.config.webui_dir).layer(trace))
+	Ok(webui_fallback(app, &state.config.webui_dir).layer(compression).layer(trace))
 }
 
 /// Startup cache reconciliation runs after the listener is up: on a slow disk a full pass used
