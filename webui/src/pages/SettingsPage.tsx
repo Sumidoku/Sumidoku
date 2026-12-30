@@ -92,6 +92,7 @@ import {
 	pushToast
 } from '../components';
 import { chapterCacheLimitBytes } from './settings/chapterCache';
+import { ChapterCacheReconcile } from './settings/ChapterCacheReconcile';
 import { ChapterCacheSources } from './settings/ChapterCacheSources';
 import { ExcludedCategoriesSetting } from './settings/ExcludedCategoriesSetting';
 import { SettingsLayout, SETTINGS_GROUPS } from './settings/SettingsLayout';
@@ -401,6 +402,7 @@ function ChapterCacheSection() {
 
 	return (
 		<Section title={t('settings.chapterCacheTitle')} desc={t('settings.chapterCacheDesc')}>
+			<ChapterCacheReconcile />
 			{settings.isPending || stats.isPending ? (
 				<Skeleton height={48} />
 			) : settings.isError || stats.isError || !settings.data || !stats.data ? (

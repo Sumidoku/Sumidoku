@@ -1346,7 +1346,13 @@ no alias is derived from migration text.
   each chapter's accounting lock across measurement (which also clears crash
   leftovers in `originals/*.staging`), writing nothing when the stored
   breakdown already matches, and committing the changed rows in batches of 128.
-  Until that pass finishes, `GET /api/v1/cache/chapters` and the 60-second
+  `GET /api/v1/cache/chapters/reconcile` reports the state, progress and error
+  of the current or last pass (kept in memory), `POST` to it starts a recount
+  and `POST …/reconcile/cancel` stops one between batches; one pass runs at a
+  time. A manual recount skips the orphan sweep, so it never needs the global
+  write lease and does not hold back reads behind a running download. Settings
+  polls the state once a second while a pass runs.
+  Until the startup pass finishes, `GET /api/v1/cache/chapters` and the 60-second
   sweep see the pre-restart accounting. That sweep evicts least-recently-used
   chapters above the soft limit, allowing a five-minute grace period. Page reads and whole-download packaging
   hold a global read lease and per-chapter read lease; refresh takes that
@@ -2178,7 +2184,8 @@ settings page's own tabs. The settings page shows the admin account and
 all management controls; there is no Users page or role-dependent UI. The
 System section lists the cover cache above the chapter-page cache: the cover
 cache shows cached entries, its entry cap and usage plus a confirmed clear,
-while the chapter-page cache shows its automatic LRU budget, usage, last error
+while the chapter-page cache shows its automatic LRU budget, usage, last error,
+the state of the cache reconciliation with start and cancel buttons,
 and a confirmed whole-cache clear. The chapter-page cache's per-source usage
 and per-source clear live in a "By source" disclosure that starts collapsed. The reader
 appends each page's `cacheRevision` to visible image and preload URLs, and

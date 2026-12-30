@@ -851,6 +851,16 @@ export type RecentPage = {
 	hasNextPage: boolean;
 };
 
+export type ReconcileStatus = {
+	status: "idle" | "running" | "completed" | "failed" | "cancelled";
+	total: number;
+	processed: number;
+	startedAt: number | null;
+	finishedAt: number | null;
+	error: string | null;
+	cancelRequested: boolean;
+};
+
 export type RegisterInternalRequest = RegisterOpdsInstance | RegisterLocalInstance;
 
 export type RegisterLocalInstance = {

@@ -527,6 +527,42 @@
 	margin-bottom: 6px;
 }
 
+.settings-reconcile {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+	padding: 12px;
+	margin-bottom: 12px;
+	border: 1px solid var(--border);
+	border-radius: var(--r-sm);
+}
+
+.settings-reconcile__head {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px 12px;
+	flex-wrap: wrap;
+}
+
+.settings-reconcile__title {
+	font-size: 14px;
+	font-weight: 600;
+}
+
+.settings-reconcile__meta {
+	margin: 0;
+	font-size: 13px;
+	color: var(--text-dim);
+	line-height: 1.5;
+}
+
+.settings-reconcile__actions {
+	display: flex;
+	gap: 8px;
+	flex-wrap: wrap;
+}
+
 /* ============ Backup ============ */
 
 .settings-backup__ops {

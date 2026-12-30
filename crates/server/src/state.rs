@@ -84,6 +84,7 @@ pub struct AppState {
 	pub tracker_tx: tokio::sync::OnceCell<crate::tracker::sync::TrackerSyncSender>,
 	/// Readers, materializers and packagers hold a read lease; cache clearing holds the write lease.
 	pub chapter_cache_gate: RwLock<()>,
+	pub reconcile: crate::cache::ReconcileJob,
 	/// Per-chapter operations serialize refresh, image reads and whole-chapter packaging without
 	/// blocking unrelated chapters behind one slow source.
 	chapter_cache_locks: tokio::sync::Mutex<HashMap<i64, std::sync::Weak<RwLock<()>>>>,
@@ -220,6 +221,7 @@ impl AppState {
 			tracker: tokio::sync::OnceCell::new(),
 			tracker_tx: tokio::sync::OnceCell::new(),
 			chapter_cache_gate: RwLock::new(()),
+			reconcile: crate::cache::ReconcileJob::default(),
 			chapter_cache_locks: tokio::sync::Mutex::new(HashMap::new()),
 			chapter_cache_builds: tokio::sync::Mutex::new(HashMap::new()),
 			chapter_cache_collect: tokio::sync::Mutex::new(()),

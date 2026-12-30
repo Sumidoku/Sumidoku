@@ -45,6 +45,7 @@ import type {
 	ProgressPatch,
 	QueuedResponse,
 	RecentPage,
+	ReconcileStatus,
 	RegisterInternalRequest,
 	RepoSource,
 	ScanOutcome,
@@ -98,6 +99,7 @@ export const qk = {
 	whoami: ['whoami'] as const,
 	apiKeys: ['api-keys'] as const,
 	chapterCache: ['chapter-cache'] as const,
+	chapterCacheReconcile: ['chapter-cache-reconcile'] as const,
 	coverCache: ['cover-cache'] as const,
 	tasks: ['tasks'] as const,
 	localTrash: ['local-trash'] as const
@@ -1012,6 +1014,30 @@ export function useChapterCacheStats() {
 		queryFn: () => api<ChapterCacheStats>('/cache/chapters')
 	});
 }
+
+export function useChapterCacheReconcile() {
+	return useQuery({
+		queryKey: qk.chapterCacheReconcile,
+		queryFn: () => api<ReconcileStatus>('/cache/chapters/reconcile'),
+		refetchInterval: (query) => (query.state.data?.status === 'running' ? 1000 : false)
+	});
+}
+
+function useReconcileAction(path: string) {
+	const qc = useQueryClient();
+	return useMutation({
+		mutationFn: () => api<ReconcileStatus>(path, { method: 'POST' }),
+		onSuccess: (status) => {
+			qc.setQueryData(qk.chapterCacheReconcile, status);
+			// A recount on a small library can finish before POST returns, so the
+			// running -> done transition in ChapterCacheReconcile never fires.
+			if (status.status !== 'running') void qc.invalidateQueries({ queryKey: qk.chapterCache });
+		}
+	});
+}
+
+export const useStartChapterCacheReconcile = () => useReconcileAction('/cache/chapters/reconcile');
+export const useCancelChapterCacheReconcile = () => useReconcileAction('/cache/chapters/reconcile/cancel');
 
 export function useClearChapterCache() {
 	const qc = useQueryClient();
