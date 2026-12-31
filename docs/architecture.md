@@ -1943,6 +1943,10 @@ falling back to the embedded face when no match exists. Canvas RIDs follow
 the normal `destroy` lifecycle, and the host
 consumes them eagerly wherever a result must outlive the actor call:
 `SourceHandle::take_page_image` encodes an image rid to PNG and drops it.
+The one exception is the encoded copy `get_image_data` hands to
+`ImageRef::data()` (`runtime/store.rs:ImageCopy`): the guest's `read_buffer`
+never calls `destroy`, so `imports/std.rs:read_buffer` frees that rid itself
+once a full read has copied every byte into guest memory.
 The `std` host's `parse_date` (`imports/std.rs`) follows Swift's
 DateFormatter as AidokuRunner drives it: the format string is translated
 token-wise (including `'…'` quoted literals, `S` fractional seconds and
