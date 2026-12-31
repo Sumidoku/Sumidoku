@@ -107,3 +107,28 @@ test('activity snapshots restore only active downloads for the current manga', (
 		[8, { status: 'queued', progress: null }]
 	]));
 });
+
+test('terminal events stamp updatedAt so the row sorts to the top of its new group', async () => {
+	const { groupDownloads } = await import('../src/lib/downloadGroups.ts');
+	const now = Math.floor(Date.now() / 1000);
+	const earlier = { ...download(1, 'finished'), updatedAt: now - 60 };
+	const active = { ...download(2, 'downloading'), updatedAt: now - 3600 };
+
+	const afterFinish = applyDownloadEvent([earlier, active], finished(2));
+	assert.ok(afterFinish[1].updatedAt >= now, 'finished stamps updatedAt');
+	assert.deepEqual(
+		groupDownloads(afterFinish).finished.map((it) => it.chapterId),
+		[2, 1],
+		'a chapter that just finished sorts ahead of older finished rows'
+	);
+
+	const afterError = applyDownloadEvent([active], { type: 'error', chapterId: 2, downloaded: 1, total: 10 });
+	assert.ok(afterError[0].updatedAt >= now, 'error stamps updatedAt');
+
+	const afterProgress = applyDownloadEvent([active], { type: 'progress', chapterId: 2, downloaded: 2, total: 10 });
+	assert.equal(afterProgress[0].updatedAt, active.updatedAt, 'non-terminal events keep updatedAt');
+
+	const stale = [{ ...download(2, 'downloading'), updatedAt: active.updatedAt }];
+	const merged = mergeDownloadResponse([afterFinish[1]], stale, new Map([[2, finished(2)]]));
+	assert.equal(merged[0].updatedAt, afterFinish[1].updatedAt, 'a stale response cannot move the row back down');
+});
