@@ -641,7 +641,14 @@ async fn scan_roots(blobs: &Path, opds: &Path) -> ApiResult<Vec<RootEntry>> {
 		.map_err(|error| crate::error::ApiError::internal(format!("chapter cache scan failed: {error}")))
 }
 
-fn apply_orphan_sweep(entries: &[RootEntry], known: &std::collections::HashSet<i64>) -> std::io::Result<()> {
+/// Best-effort per entry: one locked or unreadable leftover must not abort the whole pass and
+/// skip accounting repair for every other chapter.
+fn apply_orphan_sweep(entries: &[RootEntry], known: &std::collections::HashSet<i64>) {
+	let report = |path: &Path, result: std::io::Result<()>| {
+		if let Err(error) = result {
+			tracing::warn!(path = %path.display(), "chapter cache orphan cleanup failed: {error}");
+		}
+	};
 	for item in entries {
 		let Some(id) = item.name.strip_suffix(".previous").and_then(|s| s.parse::<i64>().ok()) else {
 			continue;
@@ -649,11 +656,11 @@ fn apply_orphan_sweep(entries: &[RootEntry], known: &std::collections::HashSet<i
 		let previous = item.path();
 		let canonical = item.root.join(id.to_string());
 		if item.is_symlink || !known.contains(&id) {
-			remove_path_sync(&previous)?;
+			report(&previous, remove_path_sync(&previous));
 		} else if !canonical.exists() {
-			std::fs::rename(previous, canonical)?;
+			report(&previous, std::fs::rename(&previous, &canonical));
 		} else {
-			remove_path_sync(&previous)?;
+			report(&previous, remove_path_sync(&previous));
 		}
 	}
 	for item in entries {
@@ -661,7 +668,7 @@ fn apply_orphan_sweep(entries: &[RootEntry], known: &std::collections::HashSet<i
 			continue;
 		}
 		if item.name.ends_with(".staging") {
-			remove_path_sync(&item.path())?;
+			report(&item.path(), remove_path_sync(&item.path()));
 			continue;
 		}
 		let orphan = match item.name.parse::<i64>() {
@@ -669,14 +676,14 @@ fn apply_orphan_sweep(entries: &[RootEntry], known: &std::collections::HashSet<i
 			Err(_) => true,
 		};
 		if orphan {
-			if item.is_dir {
-				std::fs::remove_dir_all(item.path())?;
+			let result = if item.is_dir {
+				std::fs::remove_dir_all(item.path())
 			} else {
-				std::fs::remove_file(item.path())?;
-			}
+				std::fs::remove_file(item.path())
+			};
+			report(&item.path(), result);
 		}
 	}
-	Ok(())
 }
 
 async fn existing_chapter_ids(
@@ -712,7 +719,6 @@ async fn sweep_orphans(
 	let live = disk_ids.intersection(&known).copied().collect();
 	tokio::task::spawn_blocking(move || apply_orphan_sweep(&entries, &known))
 		.await
-		.map_err(|error| crate::error::ApiError::internal(format!("chapter cache reconciliation failed: {error}")))?
 		.map_err(|error| crate::error::ApiError::internal(format!("chapter cache reconciliation failed: {error}")))?;
 	Ok(live)
 }
@@ -2023,6 +2029,36 @@ mod tests {
 		let pages_after: i64 = sqlx::query_scalar("SELECT count(*) FROM page WHERE chapter_id = ?")
 			.bind(idle).fetch_one(&state.pool).await.expect("pages after");
 		assert_eq!(pages_after, 0, "eviction resumes once the reconcile finishes");
+	}
+
+	/// One locked or unreadable leftover must not abort the pass before accounting repair runs.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn orphan_sweep_continues_past_an_unremovable_entry() {
+		use std::os::unix::fs::PermissionsExt;
+		let tmp = tempfile::tempdir().expect("tempdir");
+		let state = app_state(&tmp).await;
+		let live = cached_chapter(&state, "orphan-live", 10, unix_now()).await;
+		let blobs = state.config.page_blobs_dir();
+		assert!(blobs.starts_with(tmp.path()), "test artifacts must stay under their TempDir");
+		// A non-empty read-only orphan directory cannot be removed by a non-root user, while its
+		// sibling orphan still can.
+		let stuck = blobs.join("999001");
+		std::fs::create_dir_all(&stuck).expect("stuck dir");
+		std::fs::write(stuck.join("0.png"), b"x").expect("stuck file");
+		std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o500)).expect("read-only");
+		let removable = blobs.join("999002");
+		std::fs::create_dir_all(&removable).expect("removable dir");
+		std::fs::write(removable.join("0.png"), b"x").expect("removable file");
+
+		let result = reconcile_all(&state).await;
+		// Restore write permission before asserting so TempDir cleanup always succeeds.
+		std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o700)).expect("restore");
+		result.expect("one unremovable orphan must not fail the pass");
+		assert!(!removable.exists(), "removable orphans are still swept");
+		let page_bytes: i64 = sqlx::query_scalar("SELECT page_bytes FROM chapter_cache_state WHERE chapter_id = ?")
+			.bind(live).fetch_one(&state.pool).await.expect("repaired row");
+		assert!(page_bytes > 0, "accounting repair still runs after a failed orphan removal");
 	}
 
 }
