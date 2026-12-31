@@ -448,8 +448,10 @@ pub async fn stats(
 	})
 }
 
-/// Changed rows committed per write transaction during startup reconciliation.
-const RECONCILE_BATCH: usize = 128;
+/// Changed rows committed per write transaction during reconciliation. Each changed chapter's
+/// accounting lock is held until its batch commits, so this also bounds how many chapters can
+/// stall behind a `begin_write` wait on a busy or slow database.
+const RECONCILE_BATCH: usize = 16;
 
 /// Startup reconciliation charges historical page rows, blob trees and OPDS archives, then
 /// removes cache files whose chapter row no longer exists without following symlinks. It runs
@@ -1954,6 +1956,45 @@ mod tests {
 		enforce_limit(&state).await.expect("collect released chapter");
 		assert_eq!(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM page WHERE chapter_id=?")
 			.bind(active).fetch_one(&state.pool).await.expect("active pages"), 0);
+	}
+
+	/// Each changed chapter's accounting lock is held until its batch commits, so a batch must stay
+	/// small enough that a chapter in a later batch can still write its original while this batch
+	/// waits for the SQLite write lock (which #681 raised to 30 s).
+	#[tokio::test]
+	async fn reconcile_batch_bounds_accounting_locks_held_during_a_write_wait() {
+		let tmp = tempfile::tempdir().expect("tempdir");
+		let state = app_state(&tmp).await;
+		// 20 chapters fit in one old 128-row batch but span two 16-row batches.
+		const CHAPTERS: usize = 20;
+		let mut ids = Vec::new();
+		for i in 0..CHAPTERS {
+			ids.push(cached_chapter(&state, &format!("batch-{i}"), 10, unix_now()).await);
+		}
+		ids.sort_unstable();
+		let (first, later) = (ids[0], *ids.last().expect("later chapter"));
+
+		// Hold the SQLite write lock so the reconcile blocks in `begin_write` still holding its
+		// current batch's accounting locks.
+		let blocker = crate::db::begin_write(&state.pool).await.expect("hold write lock");
+		let task_state = state.clone();
+		let pass = tokio::spawn(async move { reconcile_all(&task_state).await });
+
+		let first_lock = state.chapter_accounting_lock(first).await;
+		let mut reached = false;
+		for _ in 0..500 {
+			if first_lock.try_lock().is_err() {
+				reached = true;
+				break;
+			}
+			tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+		}
+		assert!(reached, "reconcile never took the first batch's accounting lock");
+		let later_free = state.chapter_accounting_lock(later).await.try_lock().is_ok();
+
+		drop(blocker);
+		pass.await.expect("join reconcile").expect("reconcile");
+		assert!(later_free, "a chapter past the current batch must not wait on this batch's commit");
 	}
 
 }
