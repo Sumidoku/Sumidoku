@@ -831,6 +831,12 @@ body back (`git log -1 --format=%B`) before pushing.
   in review, amended to `b56c9b3` with `--force-with-lease`, and the squash
   merge `18dd265` landed with no trailer; every other commit merged to `main`
   that day carried none.
+- Seen again: 2026-12-30, #688's squash merge `1460fd3` landed on `main`
+  with `Co-authored-by: dyphire <qimoge@gmail.com>` and no verification
+  body, and #686 (`b1939a0`) and #689 (`7b239ee`) landed with empty squash
+  bodies. Passing `--body-file` is not enough on its own: read the squash
+  message back for both the verification record and any trailer before
+  running `gh pr merge --squash`.
 
 **Directory mtimes in tests must be set through a cross-platform crate, not
 `std::fs::File::set_modified`.** Opening a directory as a `File` and calling
