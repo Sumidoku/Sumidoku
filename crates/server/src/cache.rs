@@ -1023,6 +1023,11 @@ pub async fn clear_source_state(
 /// Enforce the configured soft limit oldest-first. The global read lease excludes a manual clear;
 /// a per-chapter write lease skips only assets currently used by a reader or download.
 pub async fn enforce_limit(state: &std::sync::Arc<crate::state::AppState>) -> ApiResult<()> {
+	// A running reconcile is still repairing `bytes`; evicting against pre-restart totals can
+	// drop page rows for chapters that are actually under budget.
+	if state.reconcile.status().status == ReconcileState::Running {
+		return Ok(());
+	}
 	let (_, max_bytes) = settings(&state.pool).await?;
 	enforce_limit_with_budget(state, max_bytes).await
 }
@@ -1995,6 +2000,29 @@ mod tests {
 		drop(blocker);
 		pass.await.expect("join reconcile").expect("reconcile");
 		assert!(later_free, "a chapter past the current batch must not wait on this batch's commit");
+	}
+
+	/// `enforce_limit` evicts against `chapter_cache_state.bytes`, which a running reconcile is
+	/// still repairing; evicting on pre-restart totals can drop chapters that are under budget.
+	#[tokio::test]
+	async fn enforce_limit_skips_while_a_reconcile_is_running() {
+		let tmp = tempfile::tempdir().expect("tempdir");
+		let state = app_state(&tmp).await;
+		sqlx::query("INSERT INTO setting(key,value) VALUES ('cache.chapterMaxBytes','0')")
+			.execute(&state.pool).await.expect("zero budget");
+		let idle = cached_chapter(&state, "sweep-during-reconcile", 10, unix_now() - 900).await;
+
+		assert!(state.reconcile.try_start(), "mark a reconcile running");
+		enforce_limit(&state).await.expect("sweep during reconcile");
+		let pages_during: i64 = sqlx::query_scalar("SELECT count(*) FROM page WHERE chapter_id = ?")
+			.bind(idle).fetch_one(&state.pool).await.expect("pages during");
+		assert_eq!(pages_during, 1, "a running reconcile must pause eviction");
+
+		state.reconcile.finish(None);
+		enforce_limit(&state).await.expect("sweep after reconcile");
+		let pages_after: i64 = sqlx::query_scalar("SELECT count(*) FROM page WHERE chapter_id = ?")
+			.bind(idle).fetch_one(&state.pool).await.expect("pages after");
+		assert_eq!(pages_after, 0, "eviction resumes once the reconcile finishes");
 	}
 
 }
