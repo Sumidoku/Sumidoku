@@ -51,8 +51,8 @@ no alias is derived from migration text.
   `api/backup.rs`).
   One gzip `CompressionLayer` wraps the router and the web UI fallback inside
   the trace layer, with a predicate that compresses only a `Content-Type`
-  allowlist (JSON, HTML, CSS, JavaScript, SVG, web manifest) above 1024 bytes;
-  an allowlist keeps chapter files, backups, images and the NDJSON/SSE streams
+  allowlist (JSON, HTML, CSS, JavaScript, SVG, web manifest) at 1024 bytes or
+  more; an allowlist keeps chapter files, backups, raster images and the NDJSON/SSE streams
   uncompressed so they keep `Content-Length` and stream line by line instead of
   being held back.
   `GET /api/v1/sources/{id}/home` (`api/mod.rs:get_home`) returns the Aidoku

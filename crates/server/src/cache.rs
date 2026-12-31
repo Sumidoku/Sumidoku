@@ -448,8 +448,10 @@ pub async fn stats(
 	})
 }
 
-/// Changed rows committed per write transaction during startup reconciliation.
-const RECONCILE_BATCH: usize = 128;
+/// Changed rows committed per write transaction during reconciliation. Each changed chapter's
+/// accounting lock is held until its batch commits, so this also bounds how many chapters can
+/// stall behind a `begin_write` wait on a busy or slow database.
+const RECONCILE_BATCH: usize = 16;
 
 /// Startup reconciliation charges historical page rows, blob trees and OPDS archives, then
 /// removes cache files whose chapter row no longer exists without following symlinks. It runs
@@ -639,7 +641,14 @@ async fn scan_roots(blobs: &Path, opds: &Path) -> ApiResult<Vec<RootEntry>> {
 		.map_err(|error| crate::error::ApiError::internal(format!("chapter cache scan failed: {error}")))
 }
 
-fn apply_orphan_sweep(entries: &[RootEntry], known: &std::collections::HashSet<i64>) -> std::io::Result<()> {
+/// Best-effort per entry: one locked or unreadable leftover must not abort the whole pass and
+/// skip accounting repair for every other chapter.
+fn apply_orphan_sweep(entries: &[RootEntry], known: &std::collections::HashSet<i64>) {
+	let report = |path: &Path, result: std::io::Result<()>| {
+		if let Err(error) = result {
+			tracing::warn!(path = %path.display(), "chapter cache orphan cleanup failed: {error}");
+		}
+	};
 	for item in entries {
 		let Some(id) = item.name.strip_suffix(".previous").and_then(|s| s.parse::<i64>().ok()) else {
 			continue;
@@ -647,11 +656,11 @@ fn apply_orphan_sweep(entries: &[RootEntry], known: &std::collections::HashSet<i
 		let previous = item.path();
 		let canonical = item.root.join(id.to_string());
 		if item.is_symlink || !known.contains(&id) {
-			remove_path_sync(&previous)?;
+			report(&previous, remove_path_sync(&previous));
 		} else if !canonical.exists() {
-			std::fs::rename(previous, canonical)?;
+			report(&previous, std::fs::rename(&previous, &canonical));
 		} else {
-			remove_path_sync(&previous)?;
+			report(&previous, remove_path_sync(&previous));
 		}
 	}
 	for item in entries {
@@ -659,7 +668,7 @@ fn apply_orphan_sweep(entries: &[RootEntry], known: &std::collections::HashSet<i
 			continue;
 		}
 		if item.name.ends_with(".staging") {
-			remove_path_sync(&item.path())?;
+			report(&item.path(), remove_path_sync(&item.path()));
 			continue;
 		}
 		let orphan = match item.name.parse::<i64>() {
@@ -667,14 +676,14 @@ fn apply_orphan_sweep(entries: &[RootEntry], known: &std::collections::HashSet<i
 			Err(_) => true,
 		};
 		if orphan {
-			if item.is_dir {
-				std::fs::remove_dir_all(item.path())?;
+			let result = if item.is_dir {
+				std::fs::remove_dir_all(item.path())
 			} else {
-				std::fs::remove_file(item.path())?;
-			}
+				std::fs::remove_file(item.path())
+			};
+			report(&item.path(), result);
 		}
 	}
-	Ok(())
 }
 
 async fn existing_chapter_ids(
@@ -710,7 +719,6 @@ async fn sweep_orphans(
 	let live = disk_ids.intersection(&known).copied().collect();
 	tokio::task::spawn_blocking(move || apply_orphan_sweep(&entries, &known))
 		.await
-		.map_err(|error| crate::error::ApiError::internal(format!("chapter cache reconciliation failed: {error}")))?
 		.map_err(|error| crate::error::ApiError::internal(format!("chapter cache reconciliation failed: {error}")))?;
 	Ok(live)
 }
@@ -1021,6 +1029,11 @@ pub async fn clear_source_state(
 /// Enforce the configured soft limit oldest-first. The global read lease excludes a manual clear;
 /// a per-chapter write lease skips only assets currently used by a reader or download.
 pub async fn enforce_limit(state: &std::sync::Arc<crate::state::AppState>) -> ApiResult<()> {
+	// A running reconcile is still repairing `bytes`; evicting against pre-restart totals can
+	// drop page rows for chapters that are actually under budget.
+	if state.reconcile.status().status == ReconcileState::Running {
+		return Ok(());
+	}
 	let (_, max_bytes) = settings(&state.pool).await?;
 	enforce_limit_with_budget(state, max_bytes).await
 }
@@ -1954,6 +1967,98 @@ mod tests {
 		enforce_limit(&state).await.expect("collect released chapter");
 		assert_eq!(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM page WHERE chapter_id=?")
 			.bind(active).fetch_one(&state.pool).await.expect("active pages"), 0);
+	}
+
+	/// Each changed chapter's accounting lock is held until its batch commits, so a batch must stay
+	/// small enough that a chapter in a later batch can still write its original while this batch
+	/// waits for the SQLite write lock (which #681 raised to 30 s).
+	#[tokio::test]
+	async fn reconcile_batch_bounds_accounting_locks_held_during_a_write_wait() {
+		let tmp = tempfile::tempdir().expect("tempdir");
+		let state = app_state(&tmp).await;
+		// 20 chapters fit in one old 128-row batch but span two 16-row batches.
+		const CHAPTERS: usize = 20;
+		let mut ids = Vec::new();
+		for i in 0..CHAPTERS {
+			ids.push(cached_chapter(&state, &format!("batch-{i}"), 10, unix_now()).await);
+		}
+		ids.sort_unstable();
+		let (first, later) = (ids[0], *ids.last().expect("later chapter"));
+
+		// Hold the SQLite write lock so the reconcile blocks in `begin_write` still holding its
+		// current batch's accounting locks.
+		let blocker = crate::db::begin_write(&state.pool).await.expect("hold write lock");
+		let task_state = state.clone();
+		let pass = tokio::spawn(async move { reconcile_all(&task_state).await });
+
+		let first_lock = state.chapter_accounting_lock(first).await;
+		let mut reached = false;
+		for _ in 0..500 {
+			if first_lock.try_lock().is_err() {
+				reached = true;
+				break;
+			}
+			tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+		}
+		assert!(reached, "reconcile never took the first batch's accounting lock");
+		let later_free = state.chapter_accounting_lock(later).await.try_lock().is_ok();
+
+		drop(blocker);
+		pass.await.expect("join reconcile").expect("reconcile");
+		assert!(later_free, "a chapter past the current batch must not wait on this batch's commit");
+	}
+
+	/// `enforce_limit` evicts against `chapter_cache_state.bytes`, which a running reconcile is
+	/// still repairing; evicting on pre-restart totals can drop chapters that are under budget.
+	#[tokio::test]
+	async fn enforce_limit_skips_while_a_reconcile_is_running() {
+		let tmp = tempfile::tempdir().expect("tempdir");
+		let state = app_state(&tmp).await;
+		sqlx::query("INSERT INTO setting(key,value) VALUES ('cache.chapterMaxBytes','0')")
+			.execute(&state.pool).await.expect("zero budget");
+		let idle = cached_chapter(&state, "sweep-during-reconcile", 10, unix_now() - 900).await;
+
+		assert!(state.reconcile.try_start(), "mark a reconcile running");
+		enforce_limit(&state).await.expect("sweep during reconcile");
+		let pages_during: i64 = sqlx::query_scalar("SELECT count(*) FROM page WHERE chapter_id = ?")
+			.bind(idle).fetch_one(&state.pool).await.expect("pages during");
+		assert_eq!(pages_during, 1, "a running reconcile must pause eviction");
+
+		state.reconcile.finish(None);
+		enforce_limit(&state).await.expect("sweep after reconcile");
+		let pages_after: i64 = sqlx::query_scalar("SELECT count(*) FROM page WHERE chapter_id = ?")
+			.bind(idle).fetch_one(&state.pool).await.expect("pages after");
+		assert_eq!(pages_after, 0, "eviction resumes once the reconcile finishes");
+	}
+
+	/// One locked or unreadable leftover must not abort the pass before accounting repair runs.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn orphan_sweep_continues_past_an_unremovable_entry() {
+		use std::os::unix::fs::PermissionsExt;
+		let tmp = tempfile::tempdir().expect("tempdir");
+		let state = app_state(&tmp).await;
+		let live = cached_chapter(&state, "orphan-live", 10, unix_now()).await;
+		let blobs = state.config.page_blobs_dir();
+		assert!(blobs.starts_with(tmp.path()), "test artifacts must stay under their TempDir");
+		// A non-empty read-only orphan directory cannot be removed by a non-root user, while its
+		// sibling orphan still can.
+		let stuck = blobs.join("999001");
+		std::fs::create_dir_all(&stuck).expect("stuck dir");
+		std::fs::write(stuck.join("0.png"), b"x").expect("stuck file");
+		std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o500)).expect("read-only");
+		let removable = blobs.join("999002");
+		std::fs::create_dir_all(&removable).expect("removable dir");
+		std::fs::write(removable.join("0.png"), b"x").expect("removable file");
+
+		let result = reconcile_all(&state).await;
+		// Restore write permission before asserting so TempDir cleanup always succeeds.
+		std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o700)).expect("restore");
+		result.expect("one unremovable orphan must not fail the pass");
+		assert!(!removable.exists(), "removable orphans are still swept");
+		let page_bytes: i64 = sqlx::query_scalar("SELECT page_bytes FROM chapter_cache_state WHERE chapter_id = ?")
+			.bind(live).fetch_one(&state.pool).await.expect("repaired row");
+		assert!(page_bytes > 0, "accounting repair still runs after a failed orphan removal");
 	}
 
 }

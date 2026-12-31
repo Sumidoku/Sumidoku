@@ -66,6 +66,10 @@ export function applyDownloadEvent(
 			patch.total = null;
 			if (status === 'queued') patch.error = null;
 		}
+		// Finished and Errors sort newest-first by updatedAt, and the event carries no timestamp.
+		if (status === 'finished' || status === 'error') {
+			patch.updatedAt = Math.floor(Date.now() / 1000);
+		}
 		return { ...item, ...patch };
 	});
 }
@@ -103,7 +107,8 @@ export function mergeDownloadResponse(
 			status: currentItem.status,
 			downloaded: currentItem.downloaded,
 			total: currentItem.total,
-			error: currentItem.status === 'error' ? item.error : currentItem.error
+			error: currentItem.status === 'error' ? item.error : currentItem.error,
+			updatedAt: Math.max(item.updatedAt, currentItem.updatedAt)
 		};
 	});
 }

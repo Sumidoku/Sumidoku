@@ -44,7 +44,7 @@ use tower_http::trace::{DefaultOnResponse, TraceLayer};
 
 const COMPRESSION_MIN_BYTES: u64 = 1024;
 
-/// An allowlist, so chapter files, backups and images keep their Content-Length and the NDJSON and
+/// An allowlist, so chapter files, backups and raster images keep their Content-Length and the NDJSON and
 /// SSE streams are not held back in the encoder.
 #[derive(Clone, Copy)]
 struct CompressibleContentType;

@@ -968,6 +968,26 @@ export function useDeleteDownload() {
 	});
 }
 
+export function useDeleteDownloadChapters() {
+	const qc = useQueryClient();
+	return useMutation({
+		mutationFn: (chapterIds: number[]) =>
+			api<{ deleted: number }>('/downloads/delete', {
+				method: 'POST',
+				body: { chapterIds },
+				silent: true
+			}),
+		onSettled: () => {
+			if (typeof window !== 'undefined') window.dispatchEvent(new Event('sumidoku:downloads-invalidated'));
+			void qc.invalidateQueries({ queryKey: ['downloads'] });
+			void qc.invalidateQueries({ queryKey: ['manga'] });
+			void qc.invalidateQueries({ queryKey: qk.library });
+			void qc.invalidateQueries({ queryKey: ['chapter'] });
+			void qc.invalidateQueries({ queryKey: qk.chapterCache });
+		}
+	});
+}
+
 export function useDeleteFinishedDownloads() {
 	const qc = useQueryClient();
 	return useMutation({

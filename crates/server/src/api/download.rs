@@ -67,29 +67,41 @@ struct DownloadRow {
 	volume_number: Option<f64>,
 }
 
-pub(crate) async fn download_entries(
-	state: &AppState,
-	manager: &DownloadManager,
-	user_id: i64,
-	manga_id: Option<i64>,
-) -> ApiResult<Vec<Value>> {
-	let rows: Vec<DownloadRow> = sqlx::query_as(
+/// Bind the manga filter only when present: an `(? IS NULL OR m.id = ?)` clause defeats the
+/// `chapter(manga_id)` index and makes SQLite scan every `download` row.
+fn download_entries_sql(manga_id: Option<i64>) -> String {
+	let mut sql = String::from(
 		"SELECT d.chapter_id, d.status, d.format, d.path, d.error, d.retries,
 		 d.created_at, d.updated_at, m.id AS manga_id, m.title AS manga_title, c.title AS chapter_title,
 		 c.number AS chapter_number, c.volume AS volume_number
 		 FROM download d
 		 JOIN chapter c ON c.id = d.chapter_id
 		 JOIN manga m ON m.id = c.manga_id
-		 WHERE d.user_id = ? AND d.dismissed_at IS NULL AND (? IS NULL OR m.id = ?)
-		 ORDER BY CASE d.status
+		 WHERE d.user_id = ? AND d.dismissed_at IS NULL",
+	);
+	if manga_id.is_some() {
+		sql.push_str(" AND c.manga_id = ?");
+	}
+	sql.push_str(
+		" ORDER BY CASE d.status
 		 WHEN 'queued' THEN 0 WHEN 'downloading' THEN 1 WHEN 'paused' THEN 2
 		 WHEN 'error' THEN 3 ELSE 4 END, d.created_at ASC, d.chapter_id ASC",
-	)
-	.bind(user_id)
-	.bind(manga_id)
-	.bind(manga_id)
-	.fetch_all(&state.pool)
-	.await?;
+	);
+	sql
+}
+
+pub(crate) async fn download_entries(
+	state: &AppState,
+	manager: &DownloadManager,
+	user_id: i64,
+	manga_id: Option<i64>,
+) -> ApiResult<Vec<Value>> {
+	let sql = download_entries_sql(manga_id);
+	let mut query = sqlx::query_as::<_, DownloadRow>(&sql).bind(user_id);
+	if let Some(manga_id) = manga_id {
+		query = query.bind(manga_id);
+	}
+	let rows = query.fetch_all(&state.pool).await?;
 	let mut entries = Vec::with_capacity(rows.len());
 	for row in rows {
 		// downloaded/total of an in-flight download lives only in manager memory; other states get null
@@ -411,5 +423,25 @@ mod tests {
 			Json(DeleteDownloadsRequest { chapter_ids: vec![finished], manga_ids: Vec::new(), finished_only: true }),
 		).await.expect("repeat delete").0;
 		assert_eq!(repeated["deleted"], 0);
+	}
+
+	/// With a manga filter the planner must reach `download` through `chapter(manga_id)` rather
+	/// than scanning every `download` row; an `(? IS NULL OR m.id = ?)` clause forces a full scan.
+	#[tokio::test]
+	async fn manga_filtered_downloads_query_reaches_download_through_an_index() {
+		let (state, _chapter, _tmp) = app().await;
+		// EXPLAIN QUERY PLAN only prepares the statement, so the placeholders need no binds.
+		use sqlx::Row;
+		let plan: Vec<String> = sqlx::query(&format!("EXPLAIN QUERY PLAN {}", download_entries_sql(Some(1))))
+			.fetch_all(&state.pool)
+			.await
+			.expect("query plan")
+			.into_iter()
+			.map(|row| row.get::<String, _>("detail"))
+			.collect();
+		assert!(
+			!plan.iter().any(|step| step.starts_with("SCAN d")),
+			"manga-filtered downloads must not scan `download`: {plan:?}"
+		);
 	}
 }

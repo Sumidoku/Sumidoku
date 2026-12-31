@@ -4,6 +4,7 @@ import { Download as DownloadIcon, Pause, Play, RotateCw, Trash2 } from 'lucide-
 import { api } from '../api/client';
 import {
 	useDeleteDownload,
+	useDeleteDownloadChapters,
 	useDownloadsClear,
 	useDownloadsStart,
 	useDownloadsStop,
@@ -63,6 +64,7 @@ export default function DownloadsPage() {
 	const stop = useDownloadsStop();
 	const clear = useDownloadsClear();
 	const del = useDeleteDownload();
+	const deleteBatch = useDeleteDownloadChapters();
 	const enqueue = useEnqueueDownloads();
 
 	// Event callbacks outside the effect can't close over the latest list, so sync via a ref; all writes go through applyItems
@@ -276,8 +278,9 @@ export default function DownloadsPage() {
 		if (ids.length === 0) return;
 		setBatchBusy(true);
 		try {
-			// Per-row DELETE is the same endpoint the row button uses; silent keeps one toast for the whole batch
-			await Promise.all(ids.map((id) => api(`/downloads/${id}`, { method: 'DELETE', silent: true })));
+			// One batch request: select-all covers the whole group, so per-row DELETEs would fan out
+			// into thousands of concurrent write transactions.
+			await deleteBatch.mutateAsync(ids);
 			applyItems((cur) => cur.filter((x) => !selected.has(x.chapterId)));
 			pushToast(t('downloads.deletedSelected', { count: ids.length }), 'info');
 		} catch {
