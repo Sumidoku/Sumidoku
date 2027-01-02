@@ -122,6 +122,11 @@ impl ApiError {
 		Self::new(StatusCode::BAD_GATEWAY, "bad_gateway", message)
 	}
 
+	/// A chapter refresh whose source returned no chapters while stored chapters exist; the stored list is kept
+	pub fn empty_chapter_list(message: impl Into<String>) -> Self {
+		Self::new(StatusCode::BAD_GATEWAY, "empty_chapter_list", message)
+	}
+
 	pub fn internal(message: impl Into<String>) -> Self {
 		Self::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", message)
 	}

@@ -12,6 +12,7 @@
     "source_error": "來源請求失敗",
     "timeout": "來源請求逾時",
     "bad_gateway": "上游請求失敗",
+    "empty_chapter_list": "來源未回傳任何章節，已保留現有章節清單",
     "tracker_rate_limited": "追蹤器請求過於頻繁，已被限流，請稍後再試",
     "internal": "伺服器內部錯誤",
     "gone": "目錄仍然不存在；請先在磁碟上還原，或永久刪除此條目",

@@ -1364,13 +1364,7 @@ async fn register_manga(
 			.await?;
 		let mut conn = crate::db::begin_write(&state.pool).await?;
 		let manga_id = upsert_manga(&mut conn, source_id, &updated, true, true, true).await?;
-		reconcile_chapters(
-			&mut conn,
-			manga_id,
-			&updated.chapters.clone().unwrap_or_default(),
-			&[],
-		)
-		.await?;
+		reconcile_chapters(&mut conn, manga_id, updated.chapters.as_deref(), &[]).await?;
 		conn.commit().await?;
 		Ok::<_, ApiError>(json!({ "id": manga_id }))
 	});
@@ -1421,21 +1415,16 @@ pub(crate) async fn find_or_register_manga(state: &Arc<AppState>, source_id: i64
 		.await?;
 		let mut conn = crate::db::begin_write(&state.pool).await?;
 		let manga_id = upsert_manga(&mut conn, source_id, &update.manga, true, true, true).await?;
+		let chapters = update.manga.chapters.as_deref().unwrap_or(&[]);
 		crate::source::reconcile_chapters_detailed(
 			&mut conn,
 			manga_id,
-			&update.manga.chapters.clone().unwrap_or_default(),
+			Some(chapters),
 			&update.protected,
 			true,
 		)
 		.await?;
-		crate::internal::local::store_epub_divina(
-			&mut conn,
-			manga_id,
-			&update.manga.chapters.clone().unwrap_or_default(),
-			&update.epub_divina,
-		)
-		.await?;
+		crate::internal::local::store_epub_divina(&mut conn, manga_id, chapters, &update.epub_divina).await?;
 		crate::internal::local::store_chapter_metadata(&mut conn, manga_id, &update.chapter_meta).await?;
 		conn.commit().await?;
 		return Ok(manga_id);
@@ -1444,13 +1433,7 @@ pub(crate) async fn find_or_register_manga(state: &Arc<AppState>, source_id: i64
 		let updated = crate::internal::opds_source::manga_update(state, source_id, initial).await?;
 		let mut conn = crate::db::begin_write(&state.pool).await?;
 		let manga_id = upsert_manga(&mut conn, source_id, &updated, true, true, true).await?;
-		reconcile_chapters(
-			&mut conn,
-			manga_id,
-			&updated.chapters.clone().unwrap_or_default(),
-			&[],
-		)
-		.await?;
+		reconcile_chapters(&mut conn, manga_id, updated.chapters.as_deref(), &[]).await?;
 		conn.commit().await?;
 		return Ok(manga_id);
 	}
@@ -1458,13 +1441,7 @@ pub(crate) async fn find_or_register_manga(state: &Arc<AppState>, source_id: i64
 	let updated = handle.get_manga_update(initial, true, true).await?;
 	let mut conn = crate::db::begin_write(&state.pool).await?;
 	let manga_id = upsert_manga(&mut conn, source_id, &updated, true, true, true).await?;
-	reconcile_chapters(
-		&mut conn,
-		manga_id,
-		&updated.chapters.clone().unwrap_or_default(),
-		&[],
-	)
-	.await?;
+	reconcile_chapters(&mut conn, manga_id, updated.chapters.as_deref(), &[]).await?;
 	conn.commit().await?;
 	Ok(manga_id)
 }
@@ -1956,7 +1933,7 @@ async fn get_chapters(
 		if crate::source::source_is_opds(&state.pool, manga.source_id).await? {
 			let updated = crate::internal::opds_source::manga_update(&state, manga.source_id, manga_from_row(&manga)).await?;
 			let mut conn = crate::db::begin_write(&state.pool).await?;
-			reconcile_chapters(&mut conn, id, &updated.chapters.clone().unwrap_or_default(), &[]).await?;
+			reconcile_chapters(&mut conn, id, updated.chapters.as_deref(), &[]).await?;
 			crate::store::manga::set_chapters_fetched_at(&mut conn, id, crate::model::unix_now()).await?;
 			conn.commit().await?;
 			return Ok(Json(chapters_json(&state, user.id, id, order_by).await?).into_response());
@@ -1971,7 +1948,7 @@ async fn get_chapters(
 					.get_manga_update_streaming(manga_from_row(&manga), false, true, partial_tx)
 					.await?;
 				let mut conn = crate::db::begin_write(&state.pool).await?;
-				reconcile_chapters(&mut conn, id, &updated.chapters.clone().unwrap_or_default(), &[]).await?;
+				reconcile_chapters(&mut conn, id, updated.chapters.as_deref(), &[]).await?;
 				crate::store::manga::set_chapters_fetched_at(&mut conn, id, crate::model::unix_now()).await?;
 				conn.commit().await?;
 				chapters_json(&state, user_id, id, order_by).await
@@ -1983,7 +1960,7 @@ async fn get_chapters(
 			.get_manga_update(manga_from_row(&manga), false, true)
 			.await?;
 		let mut conn = crate::db::begin_write(&state.pool).await?;
-		reconcile_chapters(&mut conn, id, &updated.chapters.clone().unwrap_or_default(), &[]).await?;
+		reconcile_chapters(&mut conn, id, updated.chapters.as_deref(), &[]).await?;
 		crate::store::manga::set_chapters_fetched_at(&mut conn, id, crate::model::unix_now()).await?;
 		conn.commit().await?;
 	}

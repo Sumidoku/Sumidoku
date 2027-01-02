@@ -403,7 +403,7 @@ async fn upsert_entry(
 			crate::store::manga::insert_local(&mut *tx, source_id, key, super::title_of(key), mtime, scan.entry_kind, now).await?
 		}
 	};
-	let reconciled = reconcile_chapters_detailed(&mut *tx, manga_id, &chapters, &scan.failed, true).await?;
+	let reconciled = reconcile_chapters_detailed(&mut *tx, manga_id, Some(&chapters), &scan.failed, true).await?;
 	clear_zero_page_stamps(&mut *tx, manga_id).await?;
 	// Only existing manga count as "updated"; a freshly inserted manga's chapters are part of its
 	// initial indexing and should keep updated_at NULL so it appears in latest-added only.

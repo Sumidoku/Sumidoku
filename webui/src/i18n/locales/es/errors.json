@@ -12,6 +12,7 @@
     "source_error": "La solicitud a la fuente falló",
     "timeout": "La solicitud a la fuente agotó el tiempo de espera",
     "bad_gateway": "La solicitud al servidor de origen falló",
+    "empty_chapter_list": "La fuente no devolvió capítulos; se conservó la lista de capítulos existente",
     "tracker_rate_limited": "El tracker está limitando las solicitudes. Inténtalo de nuevo más tarde.",
     "internal": "Error interno del servidor",
     "gone": "El directorio sigue sin estar disponible; restáuralo primero en el disco o elimina la entrada",
