@@ -1176,7 +1176,14 @@ mod tests {
 		let rcgen::CertifiedKey { cert, signing_key } =
 			rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).expect("self-signed");
 		let cert_der = cert.der().clone();
-		let mut server_config = rustls::ServerConfig::builder()
+		// rustls 0.23.48+ deprecated ring's provider (no post-quantum KX), but the workspace TLS stack
+		// (reqwest, sqlx) is ring-only; aws-lc-rs would add a second crypto backend for one test echo
+		#[allow(deprecated)]
+		let mut server_config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+			rustls::crypto::ring::default_provider(),
+		))
+			.with_safe_default_protocol_versions()
+			.expect("protocol versions")
 			.with_no_client_auth()
 			.with_single_cert(
 				vec![cert_der.clone()],
