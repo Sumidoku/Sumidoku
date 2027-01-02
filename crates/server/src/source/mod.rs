@@ -827,10 +827,13 @@ struct ExistingChapter {
 /// (entries the local source's scan failed to read — kmrs's failed-directory protection); a protected entry also
 /// covers the keys below it, since a container that failed to read was never walked and its chapters cannot enter
 /// the set one by one.
+/// `chapters` is `None` when the source returned no chapter data and `Some([])` when it explicitly returned an
+/// empty list. In delete mode neither may remove existing untrashed chapters: while any exist the call fails with
+/// 502 and changes nothing; with none present an empty/absent list is a no-op (absent data logs a warning).
 pub async fn reconcile_chapters(
 	conn: &mut sqlx::SqliteConnection,
 	manga_id: i64,
-	chapters: &[Chapter],
+	chapters: Option<&[Chapter]>,
 	protected: &[String],
 ) -> ApiResult<Vec<i64>> {
 	Ok(reconcile_chapters_detailed(conn, manga_id, chapters, protected, false).await?.new_ids)
@@ -842,7 +845,7 @@ pub async fn reconcile_chapters(
 pub async fn reconcile_chapters_detailed(
 	conn: &mut sqlx::SqliteConnection,
 	manga_id: i64,
-	chapters: &[Chapter],
+	chapters: Option<&[Chapter]>,
 	protected: &[String],
 	trash: bool,
 ) -> ApiResult<ReconcileOutcome> {
@@ -869,6 +872,48 @@ pub async fn reconcile_chapters_detailed(
 		.iter()
 		.min_by_key(|chapter| (chapter.source_order, chapter.id))
 		.and_then(|chapter| chapter.number);
+	if !trash {
+		let untrashed = existing.iter().filter(|chapter| chapter.trashed_at.is_none()).count();
+		let absent = chapters.is_none();
+		let empty = chapters.is_some_and(|chapters| chapters.is_empty());
+		if (absent || empty) && untrashed > 0 {
+			let source_id: Option<i64> = sqlx::query_scalar("SELECT source_id FROM manga WHERE id = ?")
+				.bind(manga_id)
+				.fetch_optional(&mut *conn)
+				.await?;
+			let returned = if absent { "None" } else { "Some([])" };
+			tracing::warn!(
+				manga_id,
+				source_id,
+				existing_chapters = untrashed,
+				returned,
+				"source returned no chapters; keeping existing chapters"
+			);
+			return Err(ApiError::bad_gateway("source returned no chapters; keeping existing chapters"));
+		}
+		if absent {
+			let source_id: Option<i64> = sqlx::query_scalar("SELECT source_id FROM manga WHERE id = ?")
+				.bind(manga_id)
+				.fetch_optional(&mut *conn)
+				.await?;
+			tracing::warn!(
+				manga_id,
+				source_id,
+				existing_chapters = untrashed,
+				returned = "None",
+				"source returned no chapter data; treating as empty"
+			);
+		}
+		if absent || empty {
+			return Ok(ReconcileOutcome {
+				new_ids: Vec::new(),
+				previous_latest_chapter_number,
+				trashed: 0,
+				restored: 0,
+			});
+		}
+	}
+	let chapters = chapters.unwrap_or(&[]);
 	let known: HashSet<String> = existing.iter().map(|chapter| chapter.key.clone()).collect();
 	let incoming: HashSet<String> = chapters.iter().map(|chapter| chapter.key.clone()).collect();
 	let is_protected = |key: &str| {
@@ -1800,12 +1845,170 @@ mod tests {
 	}
 
 	async fn run_reconcile(pool: &SqlitePool, manga_id: i64, chapters: &[Chapter]) -> ReconcileOutcome {
-		let mut tx = crate::db::begin_write(pool).await.expect("write transaction");
-		let outcome = reconcile_chapters_detailed(&mut tx, manga_id, chapters, &[], false)
+		run_reconcile_opt(pool, manga_id, Some(chapters))
 			.await
-			.expect("reconcile");
+			.expect("reconcile")
+	}
+
+	async fn run_reconcile_opt(
+		pool: &SqlitePool,
+		manga_id: i64,
+		chapters: Option<&[Chapter]>,
+	) -> ApiResult<ReconcileOutcome> {
+		let mut tx = crate::db::begin_write(pool).await.expect("write transaction");
+		let outcome = reconcile_chapters_detailed(&mut tx, manga_id, chapters, &[], false).await?;
 		tx.commit().await.expect("commit reconcile");
-		outcome
+		Ok(outcome)
+	}
+
+	#[tokio::test]
+	async fn empty_or_absent_chapter_list_keeps_existing_chapters_and_progress() {
+		let cases: [Option<&[Chapter]>; 2] = [Some(&[]), None];
+		for chapters in cases {
+			let (pool, manga_id, _tmp) = reconcile_db().await;
+			let chapter_id: i64 = sqlx::query_scalar(
+				"INSERT INTO chapter (manga_id, key, number, source_order) VALUES (?, 'keep', 1, 0) RETURNING id",
+			)
+			.bind(manga_id)
+			.fetch_one(&pool)
+			.await
+			.expect("existing chapter");
+			sqlx::query(
+				"INSERT INTO chapter_user (chapter_id, user_id, last_page_read, is_read, is_bookmarked, last_read_at)
+				 VALUES (?, 1, 7, 1, 1, 99)",
+			)
+			.bind(chapter_id)
+			.execute(&pool)
+			.await
+			.expect("existing progress");
+			let changes_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sync_change")
+				.fetch_one(&pool)
+				.await
+				.expect("changes before");
+
+			let mut tx = crate::db::begin_write(&pool).await.expect("write transaction");
+			let err = reconcile_chapters_detailed(&mut tx, manga_id, chapters, &[], false)
+				.await
+				.expect_err("empty or absent chapter list must not delete chapters");
+			assert_eq!(err.code(), "bad_gateway");
+			assert_eq!(err.message(), "source returned no chapters; keeping existing chapters");
+			drop(tx);
+
+			let kept: (String, i64, i64, i64, i64) = sqlx::query_as(
+				"SELECT c.key, cu.last_page_read, cu.is_read, cu.is_bookmarked, cu.last_read_at
+				 FROM chapter c JOIN chapter_user cu ON cu.chapter_id = c.id WHERE c.id = ?",
+			)
+			.bind(chapter_id)
+			.fetch_one(&pool)
+			.await
+			.expect("chapter and progress kept");
+			assert_eq!(kept, ("keep".into(), 7, 1, 1, 99));
+			let changes_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sync_change")
+				.fetch_one(&pool)
+				.await
+				.expect("changes after");
+			assert_eq!(changes_after, changes_before, "guard must not journal deletions");
+		}
+	}
+
+	#[tokio::test]
+	async fn empty_or_absent_chapter_list_without_existing_chapters_is_noop() {
+		let cases: [Option<&[Chapter]>; 2] = [Some(&[]), None];
+		for chapters in cases {
+			let (pool, manga_id, _tmp) = reconcile_db().await;
+			let outcome = run_reconcile_opt(&pool, manga_id, chapters)
+				.await
+				.expect("empty source with no existing chapters is a no-op");
+			assert!(outcome.new_ids.is_empty());
+			let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chapter WHERE manga_id = ?")
+				.bind(manga_id)
+				.fetch_one(&pool)
+				.await
+				.expect("chapter count");
+			assert_eq!(count, 0);
+		}
+	}
+
+	#[tokio::test]
+	async fn non_empty_chapter_list_still_deletes_vanished_and_keeps_locked_or_protected() {
+		let (pool, manga_id, _tmp) = reconcile_db().await;
+		let vanished: i64 = sqlx::query_scalar(
+			"INSERT INTO chapter (manga_id, key, number, source_order) VALUES (?, 'vanished', 9, 0) RETURNING id",
+		)
+		.bind(manga_id)
+		.fetch_one(&pool)
+		.await
+		.expect("vanished chapter");
+		let locked: i64 = sqlx::query_scalar(
+			"INSERT INTO chapter (manga_id, key, number, source_order) VALUES (?, 'locked', 8, 1) RETURNING id",
+		)
+		.bind(manga_id)
+		.fetch_one(&pool)
+		.await
+		.expect("locked chapter");
+		sqlx::query("INSERT INTO download (chapter_id, user_id, status, format, path) VALUES (?, 1, 'finished', 'cbz', 'locked.cbz')")
+			.bind(locked)
+			.execute(&pool)
+			.await
+			.expect("download row");
+		let protected: i64 = sqlx::query_scalar(
+			"INSERT INTO chapter (manga_id, key, number, source_order) VALUES (?, 'protected', 7, 2) RETURNING id",
+		)
+		.bind(manga_id)
+		.fetch_one(&pool)
+		.await
+		.expect("protected chapter");
+
+		let mut tx = crate::db::begin_write(&pool).await.expect("write transaction");
+		let outcome = reconcile_chapters_detailed(
+			&mut tx,
+			manga_id,
+			Some(&[reconcile_chapter("incoming", Some(1.0), None)]),
+			&["protected".into()],
+			false,
+		)
+		.await
+		.expect("non-empty reconcile");
+		tx.commit().await.expect("commit reconcile");
+		assert_eq!(outcome.new_ids.len(), 1);
+		let vanished_exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chapter WHERE id = ?")
+			.bind(vanished)
+			.fetch_one(&pool)
+			.await
+			.expect("vanished count");
+		assert_eq!(vanished_exists, 0);
+		for id in [locked, protected] {
+			let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chapter WHERE id = ?")
+				.bind(id)
+				.fetch_one(&pool)
+				.await
+				.expect("kept count");
+			assert_eq!(exists, 1);
+		}
+	}
+
+	#[tokio::test]
+	async fn trash_mode_with_empty_list_still_trashes_existing() {
+		let (pool, manga_id, _tmp) = reconcile_db().await;
+		let chapter_id: i64 = sqlx::query_scalar(
+			"INSERT INTO chapter (manga_id, key, source_order) VALUES (?, 'trash-me', 0) RETURNING id",
+		)
+		.bind(manga_id)
+		.fetch_one(&pool)
+		.await
+		.expect("chapter");
+		let mut tx = crate::db::begin_write(&pool).await.expect("write transaction");
+		let outcome = reconcile_chapters_detailed(&mut tx, manga_id, Some(&[]), &[], true)
+			.await
+			.expect("trash reconcile");
+		tx.commit().await.expect("commit trash");
+		assert_eq!(outcome.trashed, 1);
+		let trashed_at: Option<i64> = sqlx::query_scalar("SELECT trashed_at FROM chapter WHERE id = ?")
+			.bind(chapter_id)
+			.fetch_one(&pool)
+			.await
+			.expect("trashed chapter");
+		assert!(trashed_at.is_some());
 	}
 
 	#[tokio::test]

@@ -149,9 +149,9 @@ async fn analyze_metadata(state: &Arc<AppState>, source_id: i64, manga_id: i64, 
 	update.manga.update_strategy = crate::model::update_strategy_from_int(strategy);
 	update.manga.next_update_time = next_at;
 	crate::source::upsert_manga(&mut tx, source_id, &update.manga, true, true, true).await?;
-	let chapters = update.manga.chapters.clone().unwrap_or_default();
-	crate::source::reconcile_chapters_detailed(&mut tx, manga_id, &chapters, &update.protected, true).await?;
-	super::store_epub_divina(&mut tx, manga_id, &chapters, &update.epub_divina).await?;
+	let chapters = update.manga.chapters.as_deref().unwrap_or(&[]);
+	crate::source::reconcile_chapters_detailed(&mut tx, manga_id, Some(chapters), &update.protected, true).await?;
+	super::store_epub_divina(&mut tx, manga_id, chapters, &update.epub_divina).await?;
 	super::store_chapter_metadata(&mut tx, manga_id, &update.chapter_meta).await?;
 	tx.commit().await?;
 	Ok(())

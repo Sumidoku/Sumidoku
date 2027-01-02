@@ -340,3 +340,92 @@ async fn chapters_refresh_ndjson_streams_partials() {
 	assert_eq!(status, StatusCode::OK);
 	assert_eq!(events[1]["payload"], buffered);
 }
+
+#[tokio::test]
+async fn chapters_refresh_with_no_source_chapters_fails_and_keeps_existing() {
+	let TestApp { app, tmp, db_path, .. } = test_app().await;
+	install_fixture_source(&tmp, "en.mutation", "Mutation Source", &common::mutation_wasm_path());
+	let ids = scan_sources(&app).await;
+	let source_id = ids
+		.iter()
+		.find(|(key, _)| key == "en.mutation")
+		.map(|(_, id)| *id)
+		.expect("mutation source id");
+	// mutation fixture's get_manga_update leaves chapters as None; with no existing chapters that is a no-op registration
+	let (status, body) = request(
+		&app,
+		"POST",
+		"/api/v1/manga",
+		Some(serde_json::json!({"sourceId": source_id, "mangaKey": "empty-source"})),
+	)
+	.await;
+	assert_eq!(status, StatusCode::OK);
+	let manga_id = body["id"].as_i64().expect("manga id");
+	let pool = common::connect_db(&db_path).await;
+	let chapter_id: i64 = sqlx::query_scalar(
+		"INSERT INTO chapter (manga_id, key, source_order) VALUES (?, 'c1', 0) RETURNING id",
+	)
+	.bind(manga_id)
+	.fetch_one(&pool)
+	.await
+	.expect("existing chapter");
+	sqlx::query(
+		"INSERT INTO chapter_user (chapter_id, user_id, last_page_read, is_read, is_bookmarked, last_read_at)
+		 VALUES (?, 1, 5, 1, 1, 123)",
+	)
+	.bind(chapter_id)
+	.execute(&pool)
+	.await
+	.expect("existing progress");
+	let changes_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sync_change")
+		.fetch_one(&pool)
+		.await
+		.expect("changes before");
+	let stamp_before: Option<i64> = sqlx::query_scalar("SELECT chapters_last_fetched_at FROM manga WHERE id = ?")
+		.bind(manga_id)
+		.fetch_one(&pool)
+		.await
+		.expect("chapters stamp before");
+
+	let (status, body) = request(
+		&app,
+		"GET",
+		&format!("/api/v1/manga/{manga_id}/chapters?refresh=1"),
+		None,
+	)
+	.await;
+	assert_eq!(status, StatusCode::BAD_GATEWAY);
+	assert_eq!(body["error"]["code"], "bad_gateway");
+
+	let (status, _, events) = request_ndjson(
+		&app,
+		"GET",
+		&format!("/api/v1/manga/{manga_id}/chapters?refresh=1"),
+		None,
+	)
+	.await;
+	assert_eq!(status, StatusCode::OK);
+	assert_eq!(event_types(&events), ["error"]);
+	assert_eq!(events[0]["error"]["code"], "bad_gateway");
+
+	let kept: (String, i64, i64, i64, i64) = sqlx::query_as(
+		"SELECT c.key, cu.last_page_read, cu.is_read, cu.is_bookmarked, cu.last_read_at
+		 FROM chapter c JOIN chapter_user cu ON cu.chapter_id = c.id WHERE c.id = ?",
+	)
+	.bind(chapter_id)
+	.fetch_one(&pool)
+	.await
+	.expect("chapter and progress kept");
+	assert_eq!(kept, ("c1".into(), 5, 1, 1, 123));
+	let stamp_after: Option<i64> = sqlx::query_scalar("SELECT chapters_last_fetched_at FROM manga WHERE id = ?")
+		.bind(manga_id)
+		.fetch_one(&pool)
+		.await
+		.expect("chapters stamp after");
+	assert_eq!(stamp_after, stamp_before, "failed refresh must not advance chapters_last_fetched_at");
+	let changes_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sync_change")
+		.fetch_one(&pool)
+		.await
+		.expect("changes after");
+	assert_eq!(changes_after, changes_before, "failed refresh must not write tombstones");
+}

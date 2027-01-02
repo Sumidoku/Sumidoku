@@ -438,10 +438,10 @@ impl UpdateScheduler {
 						.await?;
 					refreshed.update_strategy = update_strategy_from_int(update_strategy);
 					upsert_manga(&mut tx, manga.source_id, &refreshed, true, true, false).await?;
-					let chapters = update.manga.chapters.clone().unwrap_or_default();
+					let chapters = update.manga.chapters.as_deref().unwrap_or(&[]);
 					let reconciled =
-						reconcile_chapters_detailed(&mut tx, manga.id, &chapters, &update.protected, true).await?;
-					crate::internal::local::store_epub_divina(&mut tx, manga.id, &chapters, &update.epub_divina).await?;
+						reconcile_chapters_detailed(&mut tx, manga.id, Some(chapters), &update.protected, true).await?;
+					crate::internal::local::store_epub_divina(&mut tx, manga.id, chapters, &update.epub_divina).await?;
 					crate::internal::local::store_chapter_metadata(&mut tx, manga.id, &update.chapter_meta).await?;
 					crate::store::manga::set_next_update(&mut tx, manga.id, next_update_time, next_update_is_fallback, now).await?;
 					tx.commit().await?;
@@ -630,7 +630,7 @@ async fn persist_success(
 	let reconciled = reconcile_chapters_detailed(
 		conn,
 		manga.id,
-		updated.chapters.as_deref().unwrap_or(&[]),
+		updated.chapters.as_deref(),
 		protected,
 		false,
 	)
@@ -763,6 +763,13 @@ mod tests {
 	fn partial_wasm() -> String {
 		std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 			.join("../wasm/tests/fixtures/partial/main.wasm")
+			.display()
+			.to_string()
+	}
+
+	fn mutation_wasm() -> String {
+		std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+			.join("../wasm/tests/fixtures/mutation/main.wasm")
 			.display()
 			.to_string()
 	}
@@ -1369,6 +1376,87 @@ mod tests {
 				.expect("fetch times");
 		assert_eq!(times, (Some(777), Some(555)));
 		assert_eq!(scheduler.summary().await.failed, 1);
+	}
+
+	#[tokio::test]
+	async fn update_with_no_chapters_fails_and_keeps_chapters_and_progress() {
+		// mutation fixture's get_manga_update returns the input Manga unchanged, so chapters is None
+		let (state, source_id, _tmp) = union_state_with_wasm(Config::default(), mutation_wasm()).await;
+		let manga_id = add_manga(&state, source_id, "empty-source").await;
+		add_to_library(&state, manga_id, 1).await;
+		let chapter_id = add_chapter(&state, manga_id, "old").await;
+		sqlx::query(
+			"INSERT INTO chapter_user (chapter_id, user_id, last_page_read, is_read, is_bookmarked, last_read_at)
+			 VALUES (?, 1, 4, 1, 1, 88)",
+		)
+		.bind(chapter_id)
+		.execute(&state.pool)
+		.await
+		.expect("progress");
+		sqlx::query("UPDATE manga SET next_update_time = 777, chapters_last_fetched_at = 555 WHERE id = ?")
+			.bind(manga_id)
+			.execute(&state.pool)
+			.await
+			.expect("set fetch times");
+		let changes_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sync_change")
+			.fetch_one(&state.pool)
+			.await
+			.expect("changes before");
+		let scheduler = UpdateScheduler::new(&state);
+
+		update_one_direct(&state, &scheduler, manga_id).await;
+
+		let summary = scheduler.summary().await;
+		assert_eq!((summary.complete, summary.failed), (0, 1));
+		let times: (Option<i64>, Option<i64>) =
+			sqlx::query_as("SELECT next_update_time, chapters_last_fetched_at FROM manga WHERE id = ?")
+				.bind(manga_id)
+				.fetch_one(&state.pool)
+				.await
+				.expect("fetch times");
+		assert_eq!(times, (Some(777), Some(555)), "failed reconcile must not advance timestamps");
+		let kept: (i64, i64, i64, i64, i64) = sqlx::query_as(
+			"SELECT c.id, cu.last_page_read, cu.is_read, cu.is_bookmarked, cu.last_read_at
+			 FROM chapter c JOIN chapter_user cu ON cu.chapter_id = c.id WHERE c.manga_id = ?",
+		)
+		.bind(manga_id)
+		.fetch_one(&state.pool)
+		.await
+		.expect("chapter and progress kept");
+		assert_eq!(kept, (chapter_id, 4, 1, 1, 88));
+		let changes_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sync_change")
+			.fetch_one(&state.pool)
+			.await
+			.expect("changes after");
+		assert_eq!(changes_after, changes_before, "failed reconcile must not write tombstones");
+
+		// the next fetch returning a normal non-empty chapter list succeeds and advances the timestamps
+		let row = crate::source::manga_row(&state.pool, manga_id).await.expect("manga row");
+		let mut updated = manga_from_row(&row);
+		updated.next_update_time = None;
+		updated.chapters = Some(vec![aidoku::Chapter {
+			key: "old".into(),
+			chapter_number: Some(1.0),
+			..aidoku::Chapter::default()
+		}]);
+		let settings = LibraryUpdateSettings {
+			skip_titles: Vec::new(),
+			refresh_metadata: false,
+			update_interval_hours: 0,
+			excluded_update_categories: Vec::new(),
+		};
+		let mut tx = crate::db::begin_write(&state.pool).await.expect("write transaction");
+		persist_success(&mut tx, &row, &updated, &[], &settings, 2000)
+			.await
+			.expect("next non-empty fetch succeeds");
+		tx.commit().await.expect("commit successful fetch");
+		let times: (Option<i64>, Option<i64>) =
+			sqlx::query_as("SELECT next_update_time, chapters_last_fetched_at FROM manga WHERE id = ?")
+				.bind(manga_id)
+				.fetch_one(&state.pool)
+				.await
+				.expect("advanced fetch times");
+		assert_eq!(times, (None, Some(2000)));
 	}
 
 	#[tokio::test]
