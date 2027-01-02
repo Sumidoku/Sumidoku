@@ -377,6 +377,9 @@ async fn chapters_refresh_with_no_source_chapters_fails_and_keeps_existing() {
 	.execute(&pool)
 	.await
 	.expect("existing progress");
+	// Raw SQL inserts skip the store journal; publish so a deletion would write tombstones
+	common::publish_chapter(&pool, chapter_id).await;
+	common::publish_progress(&pool, chapter_id).await;
 	let changes_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sync_change")
 		.fetch_one(&pool)
 		.await

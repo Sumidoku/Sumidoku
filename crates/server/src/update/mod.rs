@@ -1393,6 +1393,12 @@ mod tests {
 		.execute(&state.pool)
 		.await
 		.expect("progress");
+		// Raw SQL inserts skip the store journal; publish so a deletion would write tombstones
+		{
+			let mut conn = state.pool.acquire().await.expect("connection");
+			crate::store::chapter::publish(&mut conn, chapter_id).await.expect("publish chapter");
+			crate::store::progress::publish(&mut conn, chapter_id, 1).await.expect("publish progress");
+		}
 		sqlx::query("UPDATE manga SET next_update_time = 777, chapters_last_fetched_at = 555 WHERE id = ?")
 			.bind(manga_id)
 			.execute(&state.pool)

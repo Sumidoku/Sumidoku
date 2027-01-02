@@ -1881,6 +1881,12 @@ mod tests {
 			.execute(&pool)
 			.await
 			.expect("existing progress");
+			// Raw SQL inserts skip the store journal; publish so a deletion would write tombstones
+			{
+				let mut conn = pool.acquire().await.expect("connection");
+				crate::store::chapter::publish(&mut conn, chapter_id).await.expect("publish chapter");
+				crate::store::progress::publish(&mut conn, chapter_id, 1).await.expect("publish progress");
+			}
 			let changes_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sync_change")
 				.fetch_one(&pool)
 				.await
