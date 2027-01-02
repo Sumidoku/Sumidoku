@@ -1,6 +1,21 @@
 <!-- reviewed-through: f4f4a3d (2026-10-30) -->
 # Lessons from merged work
 
+**An empty or absent chapter list from a source is not evidence that every
+chapter vanished.** Remote reconciliation ran in delete mode and treated
+`Some([])` or `None` as "all chapters gone", so one bad upstream response
+hard-deleted every chapter without a download row; the foreign-key cascade
+took `chapter_user` with it, and the next successful refresh recreated the
+same keys with new ids and no progress. Reject absent/empty chapter lists
+while untrashed chapters exist, leave the transaction untouched, and only
+reconcile deletions from a non-empty `Some` list; local trash mode keeps its
+own empty-root guard.
+- Evidence: 2026-12-31, a scheduled remote update returned no chapters for 6
+  manga and deleted 518 chapters plus 512 progress rows; the following
+  refresh restored the chapters unread. The regression test asserts the 502
+  guard keeps chapters, progress and `sync_change` unchanged for both
+  `Some([])` and `None`.
+
 **`PRAGMA data_version` does not see a same-value rewrite, so it cannot
 prove a write was skipped.** SQLite skips writing pages whose contents
 did not change, so a redundant `UPDATE` or upsert that stores the same
