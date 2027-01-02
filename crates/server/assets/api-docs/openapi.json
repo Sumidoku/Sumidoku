@@ -5864,6 +5864,7 @@
               "resync_required",
               "not_in_library",
               "bad_gateway",
+              "empty_chapter_list",
               "source_error",
               "timeout",
               "internal",

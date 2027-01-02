@@ -1408,6 +1408,7 @@ mod tests {
 			.fetch_one(&state.pool)
 			.await
 			.expect("changes before");
+		assert!(changes_before > 0, "publish must journal rows for the tombstone check to mean anything");
 		let scheduler = UpdateScheduler::new(&state);
 
 		update_one_direct(&state, &scheduler, manga_id).await;

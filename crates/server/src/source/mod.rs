@@ -829,7 +829,8 @@ struct ExistingChapter {
 /// the set one by one.
 /// `chapters` is `None` when the source returned no chapter data and `Some([])` when it explicitly returned an
 /// empty list. In delete mode neither may remove existing untrashed chapters: while any exist the call fails with
-/// 502 and changes nothing; with none present an empty/absent list is a no-op (absent data logs a warning).
+/// 502 `empty_chapter_list` before writing any chapter (the caller's write transaction rolls back); with none
+/// present an empty/absent list is a no-op (absent data logs a warning).
 pub async fn reconcile_chapters(
 	conn: &mut sqlx::SqliteConnection,
 	manga_id: i64,
@@ -851,17 +852,17 @@ pub async fn reconcile_chapters_detailed(
 ) -> ApiResult<ReconcileOutcome> {
 	let now = unix_now();
 	// When the source has exactly one language, fill it into language-less chapters (mirroring AidokuRunner)
-	let fill_language: Option<String> =
-		sqlx::query_as::<_, (sqlx::types::Json<Vec<String>>,)>(
-			"SELECT s.languages FROM manga m JOIN source s ON s.id = m.source_id WHERE m.id = ?",
-		)
-		.bind(manga_id)
-		.fetch_optional(&mut *conn)
-		.await?
-		.and_then(|(languages,)| match languages.0.as_slice() {
-			[only] => Some(only.clone()),
-			_ => None,
-		});
+	let source: Option<(i64, sqlx::types::Json<Vec<String>>)> = sqlx::query_as(
+		"SELECT m.source_id, s.languages FROM manga m JOIN source s ON s.id = m.source_id WHERE m.id = ?",
+	)
+	.bind(manga_id)
+	.fetch_optional(&mut *conn)
+	.await?;
+	let source_id = source.as_ref().map(|(id, _)| *id);
+	let fill_language: Option<String> = source.and_then(|(_, languages)| match languages.0.as_slice() {
+		[only] => Some(only.clone()),
+		_ => None,
+	});
 	let existing: Vec<ExistingChapter> = sqlx::query_as(
 		"SELECT id, key, number, source_order, trashed_at FROM chapter WHERE manga_id = ?",
 	)
@@ -872,46 +873,30 @@ pub async fn reconcile_chapters_detailed(
 		.iter()
 		.min_by_key(|chapter| (chapter.source_order, chapter.id))
 		.and_then(|chapter| chapter.number);
-	if !trash {
+	if !trash && chapters.is_none_or(|chapters| chapters.is_empty()) {
 		let untrashed = existing.iter().filter(|chapter| chapter.trashed_at.is_none()).count();
 		let absent = chapters.is_none();
-		let empty = chapters.is_some_and(|chapters| chapters.is_empty());
-		if (absent || empty) && untrashed > 0 {
-			let source_id: Option<i64> = sqlx::query_scalar("SELECT source_id FROM manga WHERE id = ?")
-				.bind(manga_id)
-				.fetch_optional(&mut *conn)
-				.await?;
-			let returned = if absent { "None" } else { "Some([])" };
+		// A source with nothing stored yet legitimately returns Some([]); warn only when chapters are at risk or data was absent
+		if untrashed > 0 || absent {
 			tracing::warn!(
 				manga_id,
 				source_id,
 				existing_chapters = untrashed,
-				returned,
+				returned = if absent { "None" } else { "Some([])" },
 				"source returned no chapters; keeping existing chapters"
 			);
-			return Err(ApiError::bad_gateway("source returned no chapters; keeping existing chapters"));
 		}
-		if absent {
-			let source_id: Option<i64> = sqlx::query_scalar("SELECT source_id FROM manga WHERE id = ?")
-				.bind(manga_id)
-				.fetch_optional(&mut *conn)
-				.await?;
-			tracing::warn!(
-				manga_id,
-				source_id,
-				existing_chapters = untrashed,
-				returned = "None",
-				"source returned no chapter data; treating as empty"
-			);
+		if untrashed > 0 {
+			return Err(ApiError::empty_chapter_list(
+				"source returned no chapters; keeping existing chapters",
+			));
 		}
-		if absent || empty {
-			return Ok(ReconcileOutcome {
-				new_ids: Vec::new(),
-				previous_latest_chapter_number,
-				trashed: 0,
-				restored: 0,
-			});
-		}
+		return Ok(ReconcileOutcome {
+			new_ids: Vec::new(),
+			previous_latest_chapter_number,
+			trashed: 0,
+			restored: 0,
+		});
 	}
 	let chapters = chapters.unwrap_or(&[]);
 	let known: HashSet<String> = existing.iter().map(|chapter| chapter.key.clone()).collect();
@@ -1891,12 +1876,13 @@ mod tests {
 				.fetch_one(&pool)
 				.await
 				.expect("changes before");
+			assert!(changes_before > 0, "publish must journal rows for the tombstone check to mean anything");
 
 			let mut tx = crate::db::begin_write(&pool).await.expect("write transaction");
 			let err = reconcile_chapters_detailed(&mut tx, manga_id, chapters, &[], false)
 				.await
 				.expect_err("empty or absent chapter list must not delete chapters");
-			assert_eq!(err.code(), "bad_gateway");
+			assert_eq!(err.code(), "empty_chapter_list");
 			assert_eq!(err.message(), "source returned no chapters; keeping existing chapters");
 			drop(tx);
 

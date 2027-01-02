@@ -1062,14 +1062,17 @@ no alias is derived from migration text.
   listing when it has download rows, and deletes it otherwise — except keys
   in the `protected` set (the local source's failed-directory protection,
   see below), which survive the pass unread. In delete mode (`trash == false`,
-  every remote, OPDS and manual-refresh path) an absent (`None`) or empty
+  every remote and OPDS refresh path) an absent (`None`) or empty
   (`Some([])`) chapter list never removes existing untrashed chapters: while
-  any exist the reconcile returns 502 `bad_gateway` before any write and
-  leaves chapters, progress and journal untouched; with no untrashed chapters
-  both are a no-op (an absent list logs a warning). Only a non-empty `Some`
-  list runs the normal upsert/rekey/lock/protect/delete pass; local
-  trash-mode reconcile keeps its separate empty-root protection and is
-  unchanged. A previously unseen key with one
+  any exist the reconcile returns 502 `empty_chapter_list` before writing any
+  chapter, and the caller's write transaction rolls back (including a
+  `refresh_metadata` upsert in the same transaction), leaving chapters,
+  progress and journal untouched; with no untrashed chapters both are a no-op
+  (an absent list logs a warning). Only a non-empty `Some` list runs the
+  normal upsert/rekey/lock/protect/delete pass, so a title whose chapters were
+  all legitimately removed upstream keeps failing refresh until it leaves the
+  library. Local trash-mode reconcile keeps its separate empty-root
+  protection and is unchanged. A previously unseen key with one
   unique vanished number match rekeys that existing row in place rather than
   deleting and recreating it: the chapter id, reading progress, download rows
   and artifacts survive, and its `fetched_at` is preserved. Page rows are
@@ -1708,8 +1711,9 @@ no alias is derived from migration text.
   failed fetch or persistence pass does not advance either timestamp. A
   rejected absent/empty chapter list rolls back the whole transaction and
   counts the manga as failed so the next scheduled run retries; manual chapter
-  refresh answers 502 (or a terminal NDJSON error event) and keeps the stored
-  list. Events
+  refresh answers 502 `empty_chapter_list` (or a terminal NDJSON error event
+  with the same code), keeps the stored list, and the web UI refetches that
+  list instead of keeping streamed placeholders. Events
   and the summary carry the fetch's owner. The SSE stream and
   `GET /api/v1/update/summary` present manual and scheduled updates to the admin.
 - Source instances (`state.rs`): a `SourceHandle` actor spawns lazily on

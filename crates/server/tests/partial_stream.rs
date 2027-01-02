@@ -384,11 +384,15 @@ async fn chapters_refresh_with_no_source_chapters_fails_and_keeps_existing() {
 		.fetch_one(&pool)
 		.await
 		.expect("changes before");
-	let stamp_before: Option<i64> = sqlx::query_scalar("SELECT chapters_last_fetched_at FROM manga WHERE id = ?")
+	assert!(changes_before > 0, "publish must journal rows for the tombstone check to mean anything");
+	// Pin an old stamp: unix_now() is second-granularity, so a same-second stamp would match a wrongly advanced one
+	let stamp_before = Some(555);
+	sqlx::query("UPDATE manga SET chapters_last_fetched_at = ? WHERE id = ?")
+		.bind(stamp_before)
 		.bind(manga_id)
-		.fetch_one(&pool)
+		.execute(&pool)
 		.await
-		.expect("chapters stamp before");
+		.expect("pin chapters stamp");
 
 	let (status, body) = request(
 		&app,
@@ -398,7 +402,7 @@ async fn chapters_refresh_with_no_source_chapters_fails_and_keeps_existing() {
 	)
 	.await;
 	assert_eq!(status, StatusCode::BAD_GATEWAY);
-	assert_eq!(body["error"]["code"], "bad_gateway");
+	assert_eq!(body["error"]["code"], "empty_chapter_list");
 
 	let (status, _, events) = request_ndjson(
 		&app,
@@ -409,7 +413,7 @@ async fn chapters_refresh_with_no_source_chapters_fails_and_keeps_existing() {
 	.await;
 	assert_eq!(status, StatusCode::OK);
 	assert_eq!(event_types(&events), ["error"]);
-	assert_eq!(events[0]["error"]["code"], "bad_gateway");
+	assert_eq!(events[0]["error"]["code"], "empty_chapter_list");
 
 	let kept: (String, i64, i64, i64, i64) = sqlx::query_as(
 		"SELECT c.key, cu.last_page_read, cu.is_read, cu.is_bookmarked, cu.last_read_at

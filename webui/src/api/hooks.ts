@@ -886,9 +886,9 @@ export function useSelectCover() {
 	});
 }
 
-export function useRefreshChapters() {
-	const qc = useQueryClient();
-	return useMutation({
+/** Exported for tests: the mutation callbacks own the chapter cache across a streamed refresh */
+export function refreshChaptersOptions(qc: QueryClient) {
+	return {
 		mutationFn: (mangaId: number) =>
 			apiStream<ChapterWithDownload[], MangaUpdateStreamEvent>(`/manga/${mangaId}/chapters?refresh`, {
 				onEvent: (ev) => {
@@ -910,8 +910,16 @@ export function useRefreshChapters() {
 					qc.setQueryData(qk.chapters(mangaId), partial);
 				}
 			}),
-		onSuccess: (data, mangaId) => qc.setQueryData(qk.chapters(mangaId), data)
-	});
+		onSuccess: (data: ChapterWithDownload[], mangaId: number) => qc.setQueryData(qk.chapters(mangaId), data),
+		// A rejected (e.g. empty_chapter_list) or broken stream never delivers the terminal list, so any streamed
+		// placeholders would stay on screen; invalidate to refetch the list the server actually kept
+		onError: (_err: unknown, mangaId: number) => qc.invalidateQueries({ queryKey: qk.chapters(mangaId) })
+	};
+}
+
+export function useRefreshChapters() {
+	const qc = useQueryClient();
+	return useMutation(refreshChaptersOptions(qc));
 }
 
 // ---- history / updates pagination ----
